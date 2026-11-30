@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import httpcore
 from aioquic.asyncio import QuicConnectionProtocol, connect
 from aioquic.h3.connection import H3_ALPN, ErrorCode, H3Connection
-from aioquic.h3.events import DataReceived, GoAwayReceived, HeadersReceived
+from aioquic.h3.events import DataReceived, GoAwayReceived, H3Event, HeadersReceived
 from aioquic.h3.exceptions import H3Error
 from aioquic.quic import events
 from aioquic.quic.configuration import QuicConfiguration
@@ -180,22 +180,23 @@ class _Protocol(QuicConnectionProtocol):
                 self.acked.set()
         if self.http is not None:
             for received in self.http.handle_event(event):
-                if isinstance(received, GoAwayReceived):
-                    self.draining = True
-                    for stream_id, exchange in self.streams.items():
-                        if stream_id >= received.stream_id:
-                            exchange.fail(
-                                exceptions.ConnectionError("HTTP/3 hub refused the stream")
-                            )
-                    if not self.streams:
-                        self.close()
-                elif isinstance(received, (DataReceived, HeadersReceived)):
-                    exchange = self.streams.get(received.stream_id)
-                    if exchange is not None and not exchange.error:
-                        exchange.receive(received)
-                        if exchange.error:
-                            self._quic.stop_stream(received.stream_id, ErrorCode.H3_MESSAGE_ERROR)
-                            self.acked.set()
+                self._http_event_received(received)
+
+    def _http_event_received(self, event: H3Event) -> None:
+        if isinstance(event, GoAwayReceived):
+            self.draining = True
+            for stream_id, exchange in self.streams.items():
+                if stream_id >= event.stream_id:
+                    exchange.fail(exceptions.ConnectionError("HTTP/3 hub refused the stream"))
+            if not self.streams:
+                self.close()
+        elif isinstance(event, (DataReceived, HeadersReceived)):
+            exchange = self.streams.get(event.stream_id)
+            if exchange is not None and not exchange.error:
+                exchange.receive(event)
+                if exchange.error:
+                    self._quic.stop_stream(event.stream_id, ErrorCode.H3_MESSAGE_ERROR)
+                    self.acked.set()
 
     def datagram_received(self, data, addr) -> None:
         super().datagram_received(data, addr)
