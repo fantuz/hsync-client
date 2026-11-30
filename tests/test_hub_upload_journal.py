@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from email.parser import BytesParser
 from unittest.mock import Mock
@@ -14,7 +15,7 @@ import requests
 from hsync_common.models.file import File
 from hsync_common.models.sqlstore import reset_state_db_cache
 
-from hsync_client import sync, sync_state, transfer
+from hsync_client import remote_websocket, sync, sync_state, transfer
 from hsync_client.state_backend import reset_bucket_folder_cache
 from hsync_client.upload_journal import UploadJournal, reset_upload_state
 
@@ -88,7 +89,7 @@ def manifest(path, body):
     }
 
 
-def interrupt_overwrite(path, monkeypatch):
+def interrupt_overwrite(path, monkeypatch, *, watcher=False):
     content_file(path, b"aaaa")
     sync_state.record_base(str(path), digest(b"aaaa"), origin_cid=CID, vclock={CID: 1})
     sync_state.flush()
@@ -103,7 +104,13 @@ def interrupt_overwrite(path, monkeypatch):
 
     post = Mock(side_effect=lose_reply)
     monkeypatch.setattr(transfer, "post", post)
-    assert not transfer.upload_file(edited, check_size=False)
+    if watcher:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            monkeypatch.setattr(remote_websocket, "_get_remote_upload_executor", lambda: executor)
+            handler = remote_websocket.RemoteFileEventHandler(None, None)
+            handler._on_file_ready(edited, str(path), from_closed=True)
+    else:
+        assert not transfer.upload_file(edited, check_size=False)
     post.assert_called_once()
 
     # A new process reopens SQLite without the watcher's cached version or clock.
@@ -174,12 +181,42 @@ async def test_full_sync_retires_lost_ack_from_both_inventories(source, monkeypa
 
 
 def test_incoming_old_hub_event_preserves_unacknowledged_local_edit(source, monkeypatch):
-    _, journal = interrupt_overwrite(source, monkeypatch)
+    _, journal = interrupt_overwrite(source, monkeypatch, watcher=True)
     download = Mock()
     monkeypatch.setattr(sync, "_download_remote_version", download)
     sync.update_file(manifest(source, b"aaaa"))
     download.assert_not_called()
     assert source.read_bytes() == b"bbbb" and journal.pending()
+
+
+async def test_replacement_worker_dies_before_recording_its_new_edit(source, monkeypatch):
+    _, journal = interrupt_overwrite(source, monkeypatch)
+    # B was self-recorded before the first crash. A new worker reserved C
+    # before its own crash, then the user restored their B on disk.
+    journal.prepare_group([content_file(source, b"cccc")])
+    content_file(source, b"bbbb")
+    sync_state._stores.clear()
+    reset_state_db_cache()
+    monkeypatch.setattr(sync, "get_files_remote", lambda: [manifest(source, b"aaaa")])
+    monkeypatch.setattr(transfer, "get", Mock(return_value=reply(200, {"status": "new", "offset": 0})))
+    posted = Mock(return_value=reply(201, {}))
+    monkeypatch.setattr(transfer, "post", posted)
+    result = await sync.sync()
+    assert (result.uploaded, result.downloaded, result.failed) == (1, 0, 0)
+    posted.assert_called_once()
+    assert source.read_bytes() == b"bbbb" and not UploadJournal.configured().pending()
+
+
+async def test_out_of_scope_pending_upload_is_not_replayed(source, monkeypatch):
+    _, journal = interrupt_overwrite(source, monkeypatch)
+    monkeypatch.setitem(transfer.CONFIG, "FILTER_PATH", "another-directory")
+    monkeypatch.setattr(sync, "get_files_remote", lambda: [])
+    post = Mock()
+    monkeypatch.setattr(transfer, "post", post)
+    result = await sync.sync()
+    assert (result.uploaded, result.downloaded) == (0, 0)
+    assert journal.for_path(source.name).prior_base == digest(b"aaaa")
+    post.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -215,6 +252,48 @@ def test_late_worker_and_late_receipt_do_not_displace_current_owner(source, monk
     assert not journal.pending()
     status.assert_called_once()
     post.assert_not_called()
+
+
+@pytest.mark.parametrize("superseded", [False, True])
+async def test_deferred_upload_keeps_its_owner_and_counts_only_a_receipt(
+    source, monkeypatch, superseded
+):
+    file = content_file(source, b"aaaa")
+    journal = UploadJournal.configured()
+    timer = Mock()
+    monkeypatch.setattr(transfer.threading, "Timer", timer)
+    monkeypatch.setattr(transfer, "_wait_for_stable_file", Mock(side_effect=[False, True]))
+    post = Mock(return_value=reply(201, {}))
+    monkeypatch.setattr(transfer, "post", post)
+    counters = {"uploaded": 0, "downloaded": 0, "failed": 0}
+    await sync._execute_parallel_transfers([], [file], counters, journal=journal)
+    assert counters == {"uploaded": 0, "downloaded": 0, "failed": 0}
+    assert journal.pending()
+    post.assert_not_called()
+    if superseded:
+        (new,) = journal.prepare_group([file])
+    _, target = timer.call_args.args
+    ok = target(*timer.call_args.kwargs["args"], **timer.call_args.kwargs["kwargs"])
+    if superseded:
+        assert not ok and journal.owns(new)
+        post.assert_not_called()
+    else:
+        assert ok and not journal.pending()
+        post.assert_called_once()
+
+
+def test_empty_upload_accepts_a_confirmed_empty_prefix(source, monkeypatch):
+    file = content_file(source, b"")
+    journal = UploadJournal.configured()
+    journal.prepare_group([file])
+    monkeypatch.setattr(
+        transfer, "get", Mock(return_value=reply(200, {"status": "resumable", "offset": 0}))
+    )
+    post = Mock(return_value=reply(201, {}))
+    monkeypatch.setattr(transfer, "post", post)
+    assert transfer.upload_file(file, check_size=False)
+    post.assert_called_once()
+    assert not journal.pending()
 
 
 def test_snapshot_does_not_clear_new_generation_or_same_stat_changed_source(source):

@@ -119,7 +119,7 @@ class UploadJournal:
                 )
                 conn.execute(
                     "INSERT OR REPLACE INTO pending_hub_upload VALUES (?,?,?,?,?,?,?,?,?)",
-                    (*key, intent.sha256, intent.size, intent.generation, intent.prior_base, stored),
+                    (*key, file.sha256sum, file.size, intent.generation, intent.prior_base, stored),
                 )
                 intents.append(intent)
         return intents
@@ -201,7 +201,11 @@ class UploadJournal:
                 confirmed = []
                 for path in group:
                     source = resolve_within(self.root, path)
-                    if source is None or os.path.islink(os.path.join(self.root, path)):
+                    if (
+                        source is None
+                        or os.path.islink(os.path.join(self.root, path))
+                        or not os.path.isfile(source)
+                    ):
                         continue
                     try:
                         if compute_sha256(source) == pending[path].sha256:

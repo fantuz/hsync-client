@@ -1919,6 +1919,8 @@ def _reschedule_upload(
     reschedules_left: int | None = None,
     permissions_only: bool = False,
     inventory_observer: InventoryObserver = NOOP_INVENTORY_OBSERVER,
+    journal_intent: UploadIntent | None = None,
+    journal: UploadJournal | None = None,
 ) -> None:
     """
     Defer an upload whose file never stabilized within the configured
@@ -1968,6 +1970,8 @@ def _reschedule_upload(
         "permissions_only": permissions_only,
         "inventory_observer": inventory_observer,
     }
+    if journal_intent is not None:
+        timer_kwargs.update(journal_intent=journal_intent, journal=journal)
     timer = threading.Timer(delay, upload_file, args=(file,), kwargs=timer_kwargs)
     timer.daemon = True
     timer.start()
@@ -2200,7 +2204,9 @@ def upload_file(
         if not _wait_for_stable_file(file, from_closed):
             # File never stopped being written within the wait window: defer the
             # upload instead of transferring a half-written file.
-            _reschedule_upload(file, _reschedules_left, permissions_only, inventory_observer)
+            _reschedule_upload(
+                file, _reschedules_left, permissions_only, inventory_observer, journal_intent, journal
+            )
             return True
 
         # Refresh metadata after the write is complete. Reuse the digest
@@ -2222,7 +2228,9 @@ def upload_file(
         log.debug(f'Written file: "{file.filepath}" ({format_bytes(file.size)})')
         inventory_observer.upsert(file)
 
-    return _dispatch_upload(file, permissions_only, journal_intent, journal)
+    return _dispatch_upload(
+        file, permissions_only, journal_intent, journal, deferred=_reschedules_left is not None
+    )
 
 
 def _dispatch_upload(
@@ -2230,6 +2238,8 @@ def _dispatch_upload(
     permissions_only: bool,
     journal_intent: UploadIntent | None = None,
     journal: UploadJournal | None = None,
+    *,
+    deferred: bool = False,
 ) -> bool:
     """Run the retry-wrapped upload attempt for an already-stabilized file.
 
@@ -2249,6 +2259,8 @@ def _dispatch_upload(
                 if (
                     not source
                     or not is_sha256_hex(file.sha256sum)
+                    or os.path.islink(file.filepath)
+                    or not os.path.isfile(source)
                     or Path(source).stat().st_size != file.size
                     or compute_sha256(source) != file.sha256sum
                 ):
@@ -2275,7 +2287,7 @@ def _dispatch_upload(
             attempt()
             if journal_intent is not None:
                 journal_intent.confirmed = True
-                if retire_here and journal is not None:
+                if (retire_here or deferred) and journal is not None:
                     journal.finish([journal_intent])
     except (OSError, sqlite3.Error, ValueError, ServerError, PermanentUploadError) as exc:
         log.error(

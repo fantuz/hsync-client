@@ -1758,7 +1758,11 @@ async def _execute_parallel_transfers(
     executor = _get_transfer_executor(max_concurrent)
 
     async def transfer_with_semaphore(
-        func: Callable[[File], bool], file: File, *, is_download: bool = False
+        func: Callable[[File], bool],
+        file: File,
+        *,
+        is_download: bool = False,
+        intent: UploadIntent | None = None,
     ) -> None:
         """Execute a transfer function with semaphore limiting."""
         async with semaphore:
@@ -1786,6 +1790,9 @@ async def _execute_parallel_transfers(
                     # logged it and emitted ``transfer_failed``): count it so
                     # the cycle does not report "completed successfully".
                     _count_transfer_failure(counters)
+                    return
+                if intent is not None and not intent.confirmed:
+                    # The stability timer owns the deferred attempt.
                     return
                 counters_key = "downloaded" if is_download else "uploaded"
                 stats[counters_key] = stats.get(counters_key, 0) + 1
@@ -1829,7 +1836,9 @@ async def _execute_parallel_transfers(
                 await asyncio.gather(
                     *(
                         transfer_with_semaphore(
-                            partial(observed_upload, journal_intent=row, journal=active), file
+                            partial(observed_upload, journal_intent=row, journal=active),
+                            file,
+                            intent=row,
                         )
                         for file, row in zip(group, intents, strict=True)
                     )
@@ -3245,6 +3254,17 @@ def _resolve_permissions_only(
     return action, False
 
 
+def _version_for_listing(
+    local: File, remote: dict, pending_upload: Callable[[str], UploadIntent | None] | None
+) -> tuple[dict | None, str | None]:
+    version, base = sync_state.local_version_and_base(local.filepath or "", local.sha256sum)
+    if pending_upload and base and local.sha256sum != remote.get("sha256sum"):
+        intent = pending_upload(remote["filepath"])
+        if intent is not None:
+            base = intent.agreed_base(base)
+    return version, base
+
+
 def _actions_from_remote(
     remote_files: list[dict],
     local_files: list[dict],
@@ -3306,11 +3326,7 @@ def _actions_from_remote(
             # differs from the stored base, so the advertised version is
             # causally honest without destroying the recorded common ancestor.
             # Persistence happens only after a successful sync (merge_and_record).
-            eff, base_hash = sync_state.local_version_and_base(abs_local, local_file.sha256sum)
-            if pending_upload and base_hash and local_file.sha256sum != remote_file.sha256sum:
-                intent = pending_upload(remote_file_info["filepath"])
-                if intent is not None:
-                    base_hash = intent.agreed_base(base_hash)
+            eff, base_hash = _version_for_listing(local_file, remote_file_info, pending_upload)
             local_vclock = eff["vclock"] if eff else None
             local_corrected = eff.get("corrected_mtime", 0) if eff else 0
             # Extract the remote advertised version (absent ⇒ empty clock).
