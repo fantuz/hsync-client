@@ -104,6 +104,7 @@ SERVER_ONLY_OPTIONS = frozenset(
         "server_url",
         "server_tofu",
         "server_trust",
+        "upload_journal",
     }
 )
 

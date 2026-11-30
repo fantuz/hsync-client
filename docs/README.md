@@ -76,6 +76,7 @@ cross-network rendezvous on top of it.
 - [Auto-tuning internals](internal/autotune.md) — environment-adaptive defaults.
 - [Developer Guide](internal/developer.md) — for contributors.
 - [Test Suite Guide](internal/testing.md) — test structure, fixtures, cross-project testing.
+- [HTTP/1.1 upload measurements](internal/http1-upload-measurements.md) — SQLite durability, multipart writes and directory scan timings.
 - [Stress Test Plan](internal/stress-test-plan.md) — load/replication stress harness for p2p and server mode (design + resume checklist).
 - [Relay Rendezvous Plan](internal/relay-rendezvous-plan.md) — public third-party rendezvous services as a rendezvous alternative: feasibility study, go/no-go gates and the measurement-harness spec (plan only, not implemented).
 

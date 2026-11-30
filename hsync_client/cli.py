@@ -95,6 +95,7 @@ from hsync_client.cli_options import (
     TrashMaxSizeOpt,
     TrashOpt,
     TrashRetentionOpt,
+    UploadJournalOpt,
     UpnpOpt,
     VerboseOpt,
     _build_rendezvous_server_pins,
@@ -814,6 +815,7 @@ def server_trust_fingerprint(hostname: HostArg) -> None:
 def server(
     bucket: BucketOpt,
     server_url: ServerUrlOpt = None,
+    upload_journal: UploadJournalOpt = False,
     insecure: InsecureOpt = False,
     ca_cert: CaCertOpt = None,
     server_fingerprint: ServerFingerprintOpt = None,
