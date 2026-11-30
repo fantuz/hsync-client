@@ -60,6 +60,11 @@ would stop the copies from agreeing. Rename it locally (or add an ignore rule) a
 the next scan picks it up. The server applies the same rule to every uploaded
 filename and refuses it (`400`, `HSYNC-1007`) instead of storing a mangled name.
 
+A name **at** the limit is supported end to end: transfers write their temporary
+siblings under a bounded internal name instead of appending `.part` to the
+filename, and the server does the same for its upload, resume, delta and backup
+artifacts, so a legal name is never refused for the artifacts it implies.
+
 Names differ by case as well as by letters. The index is case-sensitive, so
 devices on a case-sensitive filesystem keep `foo` and `Foo` as two files. A device
 whose filesystem folds case can hold only one per group, and the group converges

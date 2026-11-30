@@ -14,6 +14,7 @@ mirroring the central hsync-server's behavior:
 """
 
 import time
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -205,6 +206,75 @@ class TestLANResumableUpload:
             # .part file should be gone
             part_file = tmp_path / "resume.txt.part"
             assert not part_file.exists()
+
+    def test_a_full_length_name_resumes_through_a_compact_part(self, server, tmp_path, config):
+        """A 255-byte filename streams, resumes and commits like any other.
+
+        The sibling artifact cannot carry the suffix at the component limit, so
+        the master must resolve the bounded name for the append, the status probe
+        and the final cleanup alike.
+        """
+        import hashlib
+
+        import requests
+        from hsync_common.path_validation import is_internal_name
+        from hsync_common.transfer_paths import transfer_sidecar
+
+        from hsync_client.constants import PARTIAL_DOWNLOAD_SUFFIX
+
+        _, port = server
+        name = "f" * 255
+        chunk1 = b"first chunk of data "
+        chunk2 = b"second chunk of data"
+        full = chunk1 + chunk2
+        sha = hashlib.sha256(full).hexdigest()
+        part = Path(transfer_sidecar(str(tmp_path / name), PARTIAL_DOWNLOAD_SUFFIX))
+        data = {
+            "cid": "test_cid_12345678901",
+            "path": "",
+            "size": str(len(full)),
+            "sha256sum": sha,
+            "permissions": "644",
+            "offset": "0",
+            "mtime": str(int(time.time())),
+            "ctime": str(int(time.time())),
+            "vclock": "",
+            "version_id": "",
+            "corrected_mtime": "0",
+        }
+
+        with patch("hsync_client.p2p_server.CONFIG", config):
+            resp = requests.post(
+                self._upload_url(port),
+                files={"file": (name, chunk1)},
+                data=data,
+                timeout=5,
+            )
+            assert resp.status_code == 202, resp.text
+            assert part.exists() and part.stat().st_size == len(chunk1)
+            assert is_internal_name(part.name)
+            assert len(part.name.encode()) <= 255
+
+            resp = requests.get(
+                self._status_url(port),
+                params={"filename": name, "sha256sum": sha, "size": len(full)},
+                timeout=5,
+            )
+            assert resp.status_code == 200
+            assert resp.json()["status"] == "resumable"
+            assert resp.json()["offset"] == len(chunk1)
+
+            data["offset"] = str(len(chunk1))
+            resp = requests.post(
+                self._upload_url(port),
+                files={"file": (name, chunk2)},
+                data=data,
+                timeout=5,
+            )
+            assert resp.status_code == 201, resp.text
+
+        assert (tmp_path / name).read_bytes() == full
+        assert not part.exists()
 
     def test_the_streamed_part_is_registered_while_the_upload_runs(self, server, tmp_path, config):
         """The serving role's sweep must never delete a live upload.

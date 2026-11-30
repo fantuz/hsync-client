@@ -42,7 +42,7 @@ jobs:
           repository: albertsdk/hsync-common
           ref: main
           path: hsync-common
-          token: ${{ secrets.HSYNC_COMMON_PAT }}
+          persist-credentials: false
       - uses: actions/setup-python@v7.1.0
         with: { python-version: "3.13" }
       - run: pipx install poetry==2.4.1
@@ -78,7 +78,7 @@ jobs:
           repository: albertsdk/hsync-common
           ref: main
           path: hsync-common
-          token: ${{ secrets.HSYNC_COMMON_PAT }}
+          persist-credentials: false
       - uses: actions/setup-python@v7.1.0
         with: { python-version: "3.13" }
       - run: pipx install poetry==2.4.1
@@ -152,7 +152,7 @@ jobs:
           repository: albertsdk/hsync-common
           ref: main
           path: hsync-common
-          token: ${{ secrets.HSYNC_COMMON_PAT }}
+          persist-credentials: false
       # The package version is the resolved version (tag for a push, or
       # pyproject base + optional suffix for a manual dispatch). It is exported
       # to compile.sh via HSYNC_VERSION so the .deb/.bin carry the same version

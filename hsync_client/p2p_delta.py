@@ -68,6 +68,7 @@ from hsync_common.models.delta import (
 from hsync_common.models.file import File
 from hsync_common.path_validation import resolve_within
 from hsync_common.protocol.rest import rest_delta_data_path
+from hsync_common.transfer_paths import transfer_sidecar
 from loguru import logger as log
 
 from hsync_client.compression import (
@@ -633,7 +634,7 @@ def handle_delta_apply(handler, form_fields: dict, literal_path: str) -> None:
     if not _validate_delta_ops(filepath, literal_file, ops, new_size, handler):
         return
 
-    part_path = f"{filepath}{PARTIAL_DELTA_SUFFIX}"
+    part_path = transfer_sidecar(filepath, PARTIAL_DELTA_SUFFIX)
     # Announced as in flight: the serving role's local pass sweeps abandoned
     # ``.part`` artifacts on the resync interval, and the rebuild streams here.
     register_inflight_partial(part_path)

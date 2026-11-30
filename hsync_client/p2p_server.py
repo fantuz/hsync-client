@@ -94,6 +94,7 @@ from hsync_common.protocol.transfer_progress import build_p2p_file_progress
 from hsync_common.ratelimit import TokenBucketLimiter
 from hsync_common.text import compact_json_bytes
 from hsync_common.time_utils import utc_now_epoch
+from hsync_common.transfer_paths import transfer_sidecar
 from loguru import logger as log
 
 from hsync_client.arbitration import preserve_conflict_copy
@@ -2397,7 +2398,7 @@ class P2PEndpointMixin(_HTTPTransportBase):
             self._send_error_response(HTTP_FORBIDDEN, "Access denied")
             return
 
-        partial_path = f"{file_path}{PARTIAL_DOWNLOAD_SUFFIX}"
+        partial_path = transfer_sidecar(file_path, PARTIAL_DOWNLOAD_SUFFIX)
 
         if sha256sum and is_sha256_hex(sha256sum) and Path(file_path).exists():
             actual_sha = compute_sha256(file_path)
@@ -2556,7 +2557,7 @@ class P2PEndpointMixin(_HTTPTransportBase):
         Path(dest_path_local).parent.mkdir(parents=True, exist_ok=True)
 
         ctx.dest_path = dest_path_local
-        ctx.tmp_path = dest_path_local + PARTIAL_DOWNLOAD_SUFFIX
+        ctx.tmp_path = transfer_sidecar(dest_path_local, PARTIAL_DOWNLOAD_SUFFIX)
         # Announced as in flight: the serving role's local pass sweeps abandoned
         # ``.part`` artifacts on the resync interval, and this stream's bytes must
         # survive until it finalizes (a resume keeps them for the peer's next
