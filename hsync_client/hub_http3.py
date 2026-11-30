@@ -25,6 +25,7 @@ from urllib3.util import Timeout
 
 from hsync_client.hub_http2 import _content, _response
 from hsync_client.hub_io import HubLoop
+from hsync_client.utils.http import _HTTP_RETRY_METHODS, _HTTP_RETRY_TOTAL
 
 _BLOCK = 64 * 1024
 _HIGH_WATER = 4 * _BLOCK
@@ -387,6 +388,29 @@ def _pieces(body) -> Iterator[bytes]:
             yield bytes(view[offset:offset + _BLOCK])
 
 
+def _request(pool: _Pool, request, connect_timeout, read_timeout) -> httpcore.Response:
+    body = _content(request.body)
+    protocol, exchange = pool.owner.run(
+        pool.start(_headers(request), body is not None, connect_timeout)
+    )
+    download = _Download(pool, protocol, exchange, read_timeout)
+    try:
+        if body is not None:
+            for piece in _pieces(body):
+                if not pool.owner.run(protocol.write(exchange, piece, read_timeout)):
+                    break
+            else:
+                pool.owner.run(protocol.write(exchange, b"", read_timeout))
+        pool.owner.run(_await_headers(exchange, read_timeout))
+        return httpcore.Response(
+            exchange.status, headers=exchange.headers, content=download,
+            extensions={"http_version": b"HTTP/3"},
+        )
+    except BaseException:
+        download.close()
+        raise
+
+
 class HubHttp3Adapter(adapters.BaseAdapter):
     def __init__(self, hub: str, pin: str | None, fallback: adapters.HTTPAdapter):
         self.hub, self.pin, self.fallback = hub, pin, fallback
@@ -404,26 +428,27 @@ class HubHttp3Adapter(adapters.BaseAdapter):
         if cert:
             raise exceptions.SSLError("HTTP/3 hub transport does not support client certificates", request=request)
         if isinstance(timeout, Timeout):
-            connect_timeout, read_timeout = timeout.connect_timeout, timeout.read_timeout
+            limits = timeout.clone()
+            limits.start_connect()
+            connect_timeout = Timeout.resolve_default_timeout(limits.connect_timeout)
+            read_timeout = Timeout.resolve_default_timeout(limits.read_timeout)
         else:
             connect_timeout, read_timeout = timeout if isinstance(timeout, tuple) else (timeout, timeout)
-        body = _content(request.body)
         pool = _pool(self.hub, self.pin, verify)
-        protocol, exchange = pool.owner.run(pool.start(_headers(request), body is not None, connect_timeout))
-        download = _Download(pool, protocol, exchange, read_timeout)
+        retries = _HTTP_RETRY_TOTAL if request.method in _HTTP_RETRY_METHODS and request.body is None else 0
+        for attempt in range(retries + 1):
+            try:
+                raw = _request(pool, request, connect_timeout, read_timeout)
+                break
+            except (exceptions.SSLError, exceptions.Timeout):
+                raise
+            except exceptions.ConnectionError:
+                if attempt == retries:
+                    raise
         try:
-            if body is not None:
-                for piece in _pieces(body):
-                    if not pool.owner.run(protocol.write(exchange, piece, read_timeout)):
-                        break
-                else:
-                    pool.owner.run(protocol.write(exchange, b"", read_timeout))
-            pool.owner.run(_await_headers(exchange, read_timeout))
-            raw = httpcore.Response(exchange.status, headers=exchange.headers, content=download,
-                                    extensions={"http_version": b"HTTP/3"})
             response = self.fallback.build_response(request, _response(raw, request.method))
             response.connection = self
             return response
         except BaseException:
-            download.close()
+            raw.close()
             raise

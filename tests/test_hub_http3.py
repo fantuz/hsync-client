@@ -4,6 +4,7 @@
 import asyncio
 import hashlib
 import io
+import ipaddress
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
@@ -15,9 +16,10 @@ from aioquic.h3.connection import H3_ALPN, ErrorCode, FrameType, H3Connection, e
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ProtocolNegotiated
+from cryptography import x509
+from hsync_common.ssl_utils import create_service_identity
 
 from hsync_client.hub_http3 import HubHttp3Adapter, _pool, close_h3_pools
-from hsync_client.ssl_utils import load_or_create_master_cert
 
 _LARGE = b"0123456789abcdef" * (512 * 1024)
 
@@ -56,6 +58,9 @@ class _Hub(QuicConnectionProtocol):
         path = headers[b":path"]
         if path == b"/stall":
             return
+        if path == b"/retry" and sum(h[b":path"] == path for _, _, h in self.received) == 1:
+            self._quic.reset_stream(stream_id, ErrorCode.H3_REQUEST_REJECTED)
+            return
         body, status = digest, b"200"
         out = []
         if path == b"/large":
@@ -79,9 +84,14 @@ class _Hub(QuicConnectionProtocol):
 
 
 @pytest.fixture
-async def h3_hub(tmp_path, monkeypatch, unused_udp_port):
-    monkeypatch.setenv("HSYNC_DEVICE_DIR", str(tmp_path))
-    ident = load_or_create_master_cert()
+async def h3_hub(tmp_path, unused_udp_port):
+    # The P2P identity contains a bare wildcard SAN for fingerprint pairing.
+    # This CA-validation fixture needs a certificate naming its actual hub.
+    ident = create_service_identity(
+        tmp_path / "hub.pem", tmp_path / "hub.key",
+        subject_attrs=[x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")],
+        san_list=[x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))],
+    )
     cfg = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN)
     cfg.load_cert_chain(ident.cert_file, ident.key_file)
     received = []
@@ -220,10 +230,13 @@ async def test_reset_does_not_replay_and_read_timeout_isolated(h3_hub):
                 session.post(url + "/reset", data=io.BytesIO(data), timeout=5)
             with pytest.raises(requests.exceptions.ReadTimeout):
                 session.get(url + "/stall", timeout=(3, 0.2))
+            assert session.get(url + "/retry", timeout=5).raw.version == 30
             assert session.post(url + "/digest", data=io.BytesIO(data), timeout=10).text == hashlib.sha256(data).hexdigest()
 
     await asyncio.to_thread(transfer)
-    assert [headers[b":path"] for _, _, headers in seen] == [b"/reset", b"/stall", b"/digest"]
+    assert [headers[b":path"] for _, _, headers in seen] == [
+        b"/reset", b"/stall", b"/retry", b"/retry", b"/digest",
+    ]
     assert len({peer for peer, _, _ in seen}) == 1
 
 

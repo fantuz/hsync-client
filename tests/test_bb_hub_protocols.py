@@ -33,7 +33,7 @@ class _BatchGate(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
-            self.server.batches[self.path].wait()
+            self.server.batches[urlsplit(self.path).path].wait()
         except threading.BrokenBarrierError:
             self.send_error(504, "Fewer than 16 simultaneous transfers reached Caddy")
         else:
@@ -181,6 +181,7 @@ def edge(tmp_path, restartable_live_server, bb_restartable_bucket, batch_gate):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
+            print(log.read_text(encoding="utf-8")[-4000:])
 
 
 def _sync(hub, base, flag, directory, bucket, direction):
