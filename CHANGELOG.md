@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Add opt-in HTTP/2 for concurrent HTTPS hub transfers with `hsync server --http2`.
+  After an interrupted upload the client checks the hub’s file status before resending.
 
 - A sync trash: a deletion applied by the cycle moves the file into a
   device-local store (`<state dir>/trash`, `--trash-dir`) instead of unlinking

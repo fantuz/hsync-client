@@ -68,6 +68,9 @@ the WSS event stream pins the live connection via
 
 ## Reconnect & resilience
 
+- Hub retries use the per-file status endpoint after an uncertain write, even for small uploads. `hsync_client/transfer.py::_dispatch_upload`, `hsync_client/transfer.py::_get_upload_status`. A consumed streaming request body cannot be iterated again by the connection pool.
+- See [hub recovery and protocol measurements](../../docs/internal/hub-transport-evaluation.md) for crash-test scope, HTTP/2 credit and the curl HTTP/3 comparison.
+
 - `remote_connect` (`hsync_client/remote_websocket.py::remote_connect`) is an infinite loop: each
   iteration re-measures RTT and re-seeds bandwidth (`_refresh_network_tuning()`,
   `hsync_client/remote_websocket.py::remote_connect`) and runs a full `sync()` before `remote_events`; on `ConnectionClosed`

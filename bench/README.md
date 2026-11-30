@@ -164,3 +164,21 @@ stdlib-only contract of the measurement core holds:
 
 `bench/compare.py` is equally stdlib-only and never imports `hsync_client`; its
 pure `compare()` decision function is pinned by `tests/test_bench_compare.py`.
+
+### Compare hub HTTP transports
+
+`bench_hub_http_downloads.py` reads existing files from a hub using a single
+curl build. To include HTTP/3, curl must list HTTP3 in `curl -V`, and the hub's
+TLS endpoint must accept QUIC over UDP. Use a read-only bucket credential in
+`HSYNC_API_KEY` and a JSON manifest mapping each remote filename to its expected
+SHA-256. Supply `--ca bundle.pem` for a private CA.
+
+```sh
+python bench/bench_hub_http_downloads.py https://hub.example.org photos manifest.json \
+  --workers 16 32 --requests 128 --rounds 5
+```
+
+Each batch starts a fresh curl process. It counts file downloads per second
+through receipt of the full bodies, checks the negotiated protocol and verifies
+every digest before printing a result. TLS setup and local writes are included.
+To compare HTTPS over TCP alone, pass `--protocols 1.1 2`.

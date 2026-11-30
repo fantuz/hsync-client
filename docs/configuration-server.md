@@ -37,6 +37,11 @@ Connections using a forward proxy, a client certificate, or `--insecure` use
 the existing HTTP/1.1 transport. The WebSocket event channel and P2P transfers
 use their existing transports.
 
+If a hub upload loses its reply, the client checks the stored content or
+partial offset before resending during the same retry sequence. Downloads
+verify the complete SHA-256 before replacing the destination. See the
+[recovery tests and protocol measurements](internal/hub-transport-evaluation.md).
+
 ## Server certificate trust
 
 By default the client validates the server certificate with the standard CA

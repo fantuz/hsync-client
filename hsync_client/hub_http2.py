@@ -7,7 +7,7 @@ import io
 import os
 import ssl
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from email.message import Message
 from http import HTTPStatus
 from http.client import HTTPResponse as StdlibHTTPResponse
@@ -119,12 +119,28 @@ class _Body(io.RawIOBase):
             super().close()
 
 
-def _content(body) -> bytes | Iterator[bytes] | None:
+class _SinglePassBody:
+    """A consumed upload must be rebuilt by the transfer layer after a reconnect."""
+
+    def __init__(self, chunks: Iterable[bytes]):
+        self.chunks = chunks
+        self.started = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        if self.started:
+            raise exceptions.ConnectionError("Cannot replay a streamed upload body")
+        self.started = True
+        return iter(self.chunks)
+
+
+def _content(body) -> bytes | Iterable[bytes] | None:
     if isinstance(body, str):
         return body.encode()
+    if isinstance(body, bytes) or body is None:
+        return body
     if hasattr(body, "read"):
-        return iter(lambda: body.read(64 * 1024), b"")
-    return body
+        return _SinglePassBody(iter(lambda: body.read(64 * 1024), b""))
+    return _SinglePassBody(body)
 
 
 class _Incoming(io.BufferedReader):

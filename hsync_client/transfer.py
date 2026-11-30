@@ -51,6 +51,7 @@ from hsync_common.text import escape_loguru_markup, safe_json_for_log
 from loguru import logger as log
 from requests import RequestException
 from requests.exceptions import SSLError
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 
 from hsync_client.compression import (
     CONTENT_ENCODING_ZSTD,
@@ -83,6 +84,7 @@ from hsync_client.delta_transfer import (
 from hsync_client.events import UiEventName, emit_event, emit_warning
 from hsync_client.exceptions import (
     DeclaredSizeMismatchError,
+    DownloadError,
     PermanentDownloadError,
     PermanentUploadError,
     RateLimitedError,
@@ -110,6 +112,7 @@ from hsync_client.utils import (
     get_throttle_delay,
     normalize_bucket_relpath,
     path_lock,
+    redact_headers,
     register_inflight_partial,
     set_permissions,
     unregister_inflight_partial,
@@ -629,7 +632,9 @@ def download_file(
                 source_resolver=source_resolver,
                 refresh_peer_sources=refresh_peer_sources,
             )
-    except (RequestException, ServerError) as exc:
+    except PermanentDownloadError:
+        raise  # Size-policy failures are handled by the reconcile skip-set.
+    except (RequestException, ServerError, DownloadError) as exc:
         log.error(f'Download failed after retries for "{file.filepath}": {exc}')
         _emit_transfer_failed("download", file.filepath, str(exc))
         return False
@@ -1133,9 +1138,8 @@ def _open_download_stream(
 ) -> _OpenedDownload | None:
     """Build the request, fetch the response and validate its status.
 
-    ``None`` means the attempt is done: the path could not be normalized or
-    ``_accept_download_response`` decided to skip the file (it already closed
-    the response). Retryable channels are raised for the caller's retry policy.
+    An unnormalizable path returns ``None``. Rejected responses raise
+    ``DownloadError`` and transient failures reach the per-file retry policy.
     """
     normalized_path = _normalized_download_path(file)
     if normalized_path is None:
@@ -1173,14 +1177,14 @@ def _open_download_stream(
     rtt_seconds = monotonic() - request_started
 
     log.debug(f"Request URI: {uri}")
-    log.debug(f"Request Header: {safe_json_for_log(headers)}")
+    log.debug(f"Request Header: {safe_json_for_log(redact_headers(headers))}")
     log.debug(f"Response status: {response.status_code}")
 
     accepted_offset = _accept_download_response(
         response, file, source, resume_offset, target.partial_file_path
     )
     if accepted_offset is None:
-        return None
+        raise DownloadError(f'GET "{file.filepath}" rejected (HTTP {response.status_code})')
     return _OpenedDownload(
         response=response,
         headers=headers,
@@ -1235,15 +1239,20 @@ def _write_download_body(
             counter_holder[0] = _CountingReader(
                 response.raw, bandwidth_limit=CONFIG.get("MAX_BANDWIDTH_DOWNLOAD")
             )
-            for chunk in decompress_stream(
-                counter_holder[0],
-                max_output_size=write_cap,
-                read_size=max(1, min(chunk_size, max(write_cap, 1))),
-            ):
-                output.write(chunk)
-                sha256.update(chunk)
-                written_holder[0] += len(chunk)
-                reporter.update(written_holder[0])
+            try:
+                for chunk in decompress_stream(
+                    counter_holder[0],
+                    max_output_size=write_cap,
+                    read_size=max(1, min(chunk_size, max(write_cap, 1))),
+                ):
+                    output.write(chunk)
+                    sha256.update(chunk)
+                    written_holder[0] += len(chunk)
+                    reporter.update(written_holder[0])
+            except (ProtocolError, ReadTimeoutError) as exc:
+                # The zstd reader uses response.raw, bypassing the translation
+                # in Requests.iter_content. Preserve the decoded prefix on retry.
+                raise RequestException(str(exc)) from exc
         else:
             dl_bw_limit = CONFIG.get("MAX_BANDWIDTH_DOWNLOAD")
             for chunk in response.iter_content(chunk_size=chunk_size):
@@ -1398,7 +1407,7 @@ def _validate_and_commit_download(
         resume_offset=resume_offset,
         source=source,
     ):
-        return True
+        raise DownloadError(f'Integrity check failed downloading "{file.filepath}"')
     if destination_mutation_since(full_save_path, dest_existed, dest_marker):
         log.info(
             f'Not committing "{file.filepath}": the destination was deleted '
@@ -1462,7 +1471,7 @@ def _stream_download_body(
     try:
         plan = _validate_download_headers(response, file, source, headers)
         if plan is None:
-            return
+            raise DownloadError(f'Invalid download headers for "{file.filepath}"')
         content_length = plan.content_length
         expected_sha = plan.expected_sha
         server_sha256 = plan.server_sha256
@@ -1498,7 +1507,7 @@ def _stream_download_body(
             is_compressed=is_compressed,
         )
         if not ok:
-            return
+            raise DownloadError(f'Partial prefix changed while downloading "{file.filepath}"')
         wire_bytes_holder[0] = _wire_bytes(counter_holder[0], wire_bytes_holder[0])
         body_seconds = monotonic() - body_started
 
@@ -1553,8 +1562,7 @@ def _stream_download_body(
                 str(exc),
                 discard_partial=True,
             ) from exc
-        log.error(f'Decompression failed for "{file.filepath}": {exc}')
-        return
+        raise DownloadError(f'Decompression failed for "{file.filepath}": {exc}') from exc
     except OSError as exc:
         log.error(f'Error saving file "{file.filepath}": {exc}')
         return
@@ -1589,7 +1597,8 @@ def _download_from_source_attempt(
 
     Transient failures are raised (``RequestException`` for connection-level
     errors, ``ServerError`` for 5xx) so the caller's retry policy can react;
-    permanent errors (4xx, checksum mismatch) are logged and swallowed.
+    refused responses and integrity failures raise ``DownloadError`` without
+    marking the file as permanently unsyncable.
 
     Args:
         file: File object with remote metadata (filepath, sha256sum, etc.).
@@ -1815,51 +1824,54 @@ def _apply_stat_metadata(file: File, st: stat_result) -> None:
 # =============================================================================
 
 
-def _get_upload_status(filename: str, sha256sum: str, size: int) -> tuple[str, int]:
-    """
-    Check upload status for resumable uploads.
+def _get_upload_status(
+    filename: str, sha256sum: str, size: int, *, required: bool = False
+) -> tuple[str, int]:
+    """Query the checkpoint for this path, content hash and total size.
 
-    Args:
-        filename: Path to the file within the bucket.
-        sha256sum: Expected SHA-256 checksum of the complete file.
-        size: Total file size.
-
-    Returns:
-        Tuple of (status, offset) where:
-        - status: "complete", "resumable", or "new"
-        - offset: Number of bytes already uploaded (0 if new)
+    A first-attempt probe is best effort. After an uncertain write, only a
+    recognized response authorizes another POST: an unavailable peer might
+    already have committed the previous one.
     """
+    uri = f"{CONFIG['API']['buckets']}/{CONFIG['REMOTE_BUCKET']}/files/upload-status"
     try:
-        uri = f"{CONFIG['API']['buckets']}/{CONFIG['REMOTE_BUCKET']}/files/upload-status"
-
-        params: dict[str, str | int] = {
-            "filename": filename,
-            "sha256sum": sha256sum,
-            "size": size,
-        }
         response = get(
             uri,
             headers=cast(dict[str, str], CONFIG["REQUEST_HEADERS"]),
-            params=params,
+            params={"filename": filename, "sha256sum": sha256sum, "size": size},
             verify=get_ssl_verify(),
             timeout=CONFIG.get("HTTP_TIMEOUT", HTTP_TIMEOUT_DEFAULT),
         )
         if response.status_code == 200:
             data = response.json()
-            status, offset = data.get("status", "new"), data.get("offset", 0)
-            # The server is untrusted: a negative, non-integer or oversized
-            # offset would corrupt the resumed stream (mismatched
-            # Content-Length) — clamp anything suspicious back to a fresh
-            # upload. (bool is an int subclass: exclude it explicitly.)
-            offset_is_int = isinstance(offset, int) and not isinstance(offset, bool)
-            if status == "resumable" and (
-                not offset_is_int or offset < 0 or (size > 0 and offset > size)
-            ):
-                log.warning(f"Ignoring invalid resumable offset from server: {offset!r}")
-                return "new", 0
-            return status, offset if offset_is_int else 0
+            if isinstance(data, dict):
+                status, offset = data.get("status"), data.get("offset")
+                if isinstance(offset, int) and not isinstance(offset, bool):
+                    if status == "new" and offset == 0:
+                        return "new", 0
+                    if status == "resumable" and 0 <= offset < size:
+                        return "resumable", offset
+                    if status == "complete" and offset in (0, size):
+                        return "complete", offset
+            if required:
+                raise ServerError("Invalid upload checkpoint from the hub")
+        elif required:
+            if response.status_code == 429:
+                raise RateLimitedError(
+                    "Hub rate-limited the upload status query",
+                    retry_after_s=_parse_retry_after(response.headers.get("Retry-After")),
+                )
+            if 400 <= response.status_code < 500:
+                raise PermanentUploadError(
+                    f"Upload status unavailable (HTTP {response.status_code})"
+                )
+            raise ServerError(f"Upload status unavailable (HTTP {response.status_code})")
     except RequestException:
-        pass
+        if required:
+            raise
+    except ValueError as exc:
+        if required:
+            raise ServerError("Invalid upload checkpoint from the hub") from exc
     return "new", 0
 
 
@@ -2230,14 +2242,22 @@ def _dispatch_upload(file: File, permissions_only: bool) -> bool:
     logged and surfaced as a ``transfer_failed`` event), ``True`` otherwise.
     """
     max_attempts, min_wait, max_wait = _transfer_retry_params()
-    attempt = retry_on_transient_transfer_error(max_attempts, min_wait, max_wait)(
-        _upload_file_attempt
-    )
+    confirm_checkpoint = False
+
+    @retry_on_transient_transfer_error(max_attempts, min_wait, max_wait)
+    def attempt() -> None:
+        nonlocal confirm_checkpoint
+        try:
+            _upload_file_attempt(file, permissions_only, confirm_checkpoint=confirm_checkpoint)
+        except (RequestException, ServerError):
+            confirm_checkpoint = bool(CONFIG.get("HTTP2_HUB"))
+            raise
+
     try:
         # Serialize on the local path so the read does not race a
         # concurrent download/delete of the same file.
         with path_lock(file.filepath):
-            attempt(file, permissions_only=permissions_only)
+            attempt()
     except (RequestException, ServerError, PermanentUploadError) as exc:
         log.error(
             f'Upload failed after retries for "{file.filepath}": {escape_loguru_markup(str(exc))}'
@@ -2474,14 +2494,27 @@ def _record_201_upload(file: File, response) -> None:
 def _handle_upload_conflict_response(file: File, response) -> bool:
     """Handle a 409 upload response.
 
-    Returns ``True`` when the 409 is a causal supersede/conflict-lost signal
-    (the caller should trigger a download of the current remote version on the
-    next cycle); ``False`` when the 409 is the legacy "already present" no-op
-    (the base is recorded as in-sync).
+    Return True for an upload rejection and False when the remote already
+    holds the file. Keep legacy duplicate handling outside negotiated hub mode.
     """
     body = (response.text or "")[:500]
     lower = body.lower()
-    if "superseded" in lower or "conflict_lost" in lower or "destination_changed" in lower:
+    # The hub also returns 409 for an in-flight deletion or identity conflict.
+    # Inspect its duplicate response before looking at diagnostic text: even a
+    # legitimate duplicate can have "superseded" in its filename.
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    duplicate = lower.strip() == "file already present" or (
+        isinstance(payload, dict) and payload.get("info") == "File already present"
+    )
+    if not duplicate and (
+        CONFIG.get("HTTP2_HUB")
+        or "superseded" in lower
+        or "conflict_lost" in lower
+        or "destination_changed" in lower
+    ):
         # loguru re-applies ``str.format_map`` to the rendered sink line, so
         # literal braces in a message (a JSON error body here) are read as format
         # fields and the record is dropped ("key ... not found") unless doubled.
@@ -2492,12 +2525,6 @@ def _handle_upload_conflict_response(file: File, response) -> bool:
             f'{ActionLabel.CONFLICT} Upload of "{file.filepath}" was '
             f"rejected by the remote arbitration; another cycle must reconcile it "
             f"({safe_body})"
-        )
-        emit_event(
-            UiEventName.transfer_failed,
-            op="upload",
-            file=file.filepath,
-            message=f"rejected by the remote version: {body}",
         )
         return True
     # Legacy / duplicate "already present": the server already holds this
@@ -2538,15 +2565,12 @@ def _handle_upload_response(file: File, response, t0: float) -> None:
             emit_completed_transfer("upload", file.filepath, file.size or 0)
         case 401:
             _emit_auth_error("Authentication failed", "uploading", file.filepath)
-            # The body was already streamed, so the row is in flight: close it
-            # with the matching terminal event (the auth prompt is a separate
-            # signal, not a substitute).
-            _emit_transfer_failed("upload", file.filepath, "authentication failed")
+            raise PermanentUploadError("authentication failed")
         case 403:
-            log.error(f'Access denied uploading "{file.filepath}"')
-            _emit_transfer_failed("upload", file.filepath, "access denied")
+            raise PermanentUploadError("access denied")
         case 409:
-            _handle_upload_conflict_response(file, response)
+            if _handle_upload_conflict_response(file, response):
+                raise PermanentUploadError(f"rejected by the remote version: {response.text[:500]}")
         case 429:
             # Transient: the server rate-limited the upload. Raise a retryable
             # error (not a permanent 4xx) so the wrapper waits and re-attempts
@@ -2610,6 +2634,8 @@ def _try_delta_upload(file: File, delta_ctx, t0: float) -> bool:
     try:
         upload_file_delta(file, delta_ctx)
     except (DeltaTransferError, OSError) as exc:
+        if isinstance(exc, RequestException) and CONFIG.get("HTTP2_HUB"):
+            raise  # A delta POST may already have committed. Confirm on retry.
         log.warning(f'Delta upload for "{file.filepath}" fell back to full transfer ({exc})')
         return False
     log.info(
@@ -2735,7 +2761,9 @@ def _upload_standard(
     _handle_upload_response(file, response, t0)
 
 
-def _upload_file_attempt(file: File, permissions_only: bool = False) -> None:
+def _upload_file_attempt(
+    file: File, permissions_only: bool = False, *, confirm_checkpoint: bool = False
+) -> None:
     """
     Perform a single upload attempt with resume support.
 
@@ -2768,7 +2796,7 @@ def _upload_file_attempt(file: File, permissions_only: bool = False) -> None:
         # A permission-only upload carries no content change, so it skips the
         # delta path entirely (the same-SHA branch applies the mode server-side).
         delta_ctx = None
-        if not permissions_only:
+        if not permissions_only and not confirm_checkpoint:
             delta_ctx = prepare_delta_upload(file, filename)
 
         # Self-record the local content edit before advertising it (ADR-0022
@@ -2778,13 +2806,24 @@ def _upload_file_attempt(file: File, permissions_only: bool = False) -> None:
         # instead of rejecting it as superseded/conflict (409).
         _self_record_local_edit(file)
 
-        if delta_ctx is not None and _try_delta_upload(file, delta_ctx, t0):
-            return
+        if delta_ctx is not None:
+            if _try_delta_upload(file, delta_ctx, t0):
+                return
+            # A malformed delta/apply acknowledgement can follow a commit.
+            # Check the hub before falling back to a full upload.
+            confirm_checkpoint = bool(CONFIG.get("HTTP2_HUB"))
 
         # Check for resumable upload. Permission-only uploads always probe (their
         # fast path depends on learning the peer already holds the content); small
         # non-permission uploads skip the probe and start fresh.
-        status, offset = _resolve_upload_status(file, filename, permissions_only)
+        if confirm_checkpoint:
+            if not is_sha256_hex(file.sha256sum):
+                raise PermanentUploadError(
+                    "Cannot confirm an interrupted upload without its SHA-256"
+                )
+            status, offset = _get_upload_status(filename, file.sha256sum, file.size, required=True)
+        else:
+            status, offset = _resolve_upload_status(file, filename, permissions_only)
 
         if status == "complete":
             if not permissions_only:
@@ -2830,8 +2869,6 @@ def _upload_file_attempt(file: File, permissions_only: bool = False) -> None:
         log.debug(f"        URI: {uri}")
         # safe_json_for_log escapes loguru markup but does NOT redact secrets:
         # the Authorization header (API key / P2P key) must be masked.
-        from hsync_client.utils import redact_headers
-
         log.debug(f"     Header: {safe_json_for_log(redact_headers(CONFIG['REQUEST_HEADERS']))}")
         log.debug(f"       data: {safe_json_for_log(data)}")
 

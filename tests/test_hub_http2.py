@@ -230,3 +230,22 @@ async def test_startup_health_uses_negotiated_transport(tls_hub):
             _check_server_connectivity, url, 2, True, logging.getLogger(__name__)
         )
         assert reachable and [path for path, _ in seen] == ["/health"]
+
+
+def test_refused_stream_cannot_send_the_tail_of_an_upload(monkeypatch):
+    from requests.adapters import HTTPAdapter
+
+    from hsync_client import hub_http2
+
+    class ReassignStream:
+        def handle_request(self, req):
+            # httpcore can reassign a request to another connection after GOAWAY.
+            assert next(iter(req.stream)) == b"prefix"
+            return list(req.stream)
+
+    monkeypatch.setattr(hub_http2, "_pool", lambda *args: ReassignStream())
+    url = "https://hub.example/"
+    request = requests.Request("POST", url, data=iter([b"prefix", b"suffix"])).prepare()
+    adapter = hub_http2.HubAdapter(url, None, HTTPAdapter())
+    with pytest.raises(requests.exceptions.ConnectionError, match="Cannot replay"):
+        adapter.send(request)
