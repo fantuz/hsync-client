@@ -1841,7 +1841,7 @@ def _get_upload_status(
                 if isinstance(offset, int) and not isinstance(offset, bool):
                     if status == "new" and offset == 0:
                         return "new", 0
-                    if status == "resumable" and 0 <= offset < size:
+                    if status == "resumable" and (offset == 0 or 0 < offset < size):
                         return "resumable", offset
                     if status == "complete" and offset in (0, size):
                         return "complete", offset

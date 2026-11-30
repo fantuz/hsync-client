@@ -68,7 +68,7 @@ jobs:
 
       - name: Ruff (format check)
         working-directory: hsync-client
-        run: poetry run ruff format --check .
+        run: poetry run ruff format --diff .
 
       - name: Tests
         working-directory: hsync-client
@@ -96,6 +96,7 @@ jobs:
               tests/test_utils_paths.py tests/test_utils_fs_ops.py
               tests/test_cross_platform_sync.py tests/test_capabilities.py
               tests/test_startup_imports.py tests/test_http1_transfer_recovery.py
+              tests/test_http1_transfer_efficiency.py tests/test_hub_upload_journal.py
     steps:
       - name: Checkout hsync-client
         uses: actions/checkout@v7.0.1
