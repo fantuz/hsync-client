@@ -62,6 +62,12 @@ the WSS event stream pins the live connection via
 
 ## Reconnect & resilience
 
+- `hsync_client/upload_journal.py::UploadJournal` stores pending content for one folder, hub and bucket.
+  `hsync_client/sync.py::_execute_parallel_transfers` registers planned groups before dispatch.
+  `hsync_client/transfer.py::_dispatch_upload` checks ownership under the path lock and verifies
+  the local bytes before probing an uncertain upload. Reconciliation retires matching generations
+  from a pre-listing snapshot or an acknowledged transfer. Metadata-only uploads use ordinary sync.
+
 - `remote_connect` (`hsync_client/remote_websocket.py::remote_connect`) is an infinite loop: each
   iteration re-measures RTT and re-seeds bandwidth (`_refresh_network_tuning()`,
   `hsync_client/remote_websocket.py::remote_connect`) and runs a full `sync()` before `remote_events`; on `ConnectionClosed`

@@ -69,6 +69,7 @@ class EndpointOptions:
     # ``None`` keeps the configuration default (on); the kill-switch disables the
     # udp candidate and the direct tier together.
     p2p_quic: bool | None = None
+    upload_journal: bool = False
 
 
 @dataclass(frozen=True, slots=True)

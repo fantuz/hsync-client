@@ -10,6 +10,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -29,15 +32,14 @@ jobs:
           path: hsync-client
 
       # Path dependency: ../hsync-common must sit next to this repo.
-      # hsync-common is a private repo, so the default GITHUB_TOKEN cannot read
-      # it; authenticate with a PAT stored in the HSYNC_COMMON_PAT secret.
+      # The shared dependency is public, including for fork PRs.
       - name: Checkout hsync-common
         uses: actions/checkout@v7.0.1
         with:
           repository: albertsdk/hsync-common
           ref: main
           path: hsync-common
-          token: ${{ secrets.HSYNC_COMMON_PAT }}
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v7.1.0
@@ -93,7 +95,7 @@ jobs:
             pytest-args: >-
               tests/test_utils_paths.py tests/test_utils_fs_ops.py
               tests/test_cross_platform_sync.py tests/test_capabilities.py
-              tests/test_startup_imports.py
+              tests/test_startup_imports.py tests/test_http1_transfer_recovery.py
     steps:
       - name: Checkout hsync-client
         uses: actions/checkout@v7.0.1
@@ -106,7 +108,7 @@ jobs:
           repository: albertsdk/hsync-common
           ref: main
           path: hsync-common
-          token: ${{ secrets.HSYNC_COMMON_PAT }}
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v7.1.0

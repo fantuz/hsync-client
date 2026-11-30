@@ -152,7 +152,9 @@ def reset_folder_state(folder: str | Path, *, quarantine: bool = False) -> Reset
     lock = InstanceLock.acquire(canonical)
     try:
         try:
-            versions, tombstones = get_state_db(db_path).reset_folder(folder_id)
+            from hsync_client.upload_journal import reset_upload_state
+
+            versions, tombstones = reset_upload_state(get_state_db(db_path), folder_id)
         except sqlite3.DatabaseError:
             if not quarantine:
                 raise

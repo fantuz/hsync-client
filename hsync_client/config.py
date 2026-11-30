@@ -999,6 +999,7 @@ class HsyncConfig(TypedDict):
     CID: str
     # Dry-run mode flag
     DRYRUN: bool
+    UPLOAD_JOURNAL: bool
     # Local directory path to sync
     LOCAL_BUCKET: str
     # Log file path (optional)

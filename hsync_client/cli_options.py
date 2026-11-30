@@ -296,6 +296,7 @@ def _build_run_options(values: Mapping[str, Any], **overrides: Any) -> RunOption
         endpoints=EndpointOptions(
             bucket=values["bucket"],
             server_url=overrides.get("server_url"),
+            upload_journal=values.get("upload_journal", False),
             rendezvous_server_endpoints=overrides.get("rendezvous_server_endpoints", ()),
             map_data_port=overrides.get("map_data_port"),
             rendezvous_transport=overrides.get("rendezvous_transport"),
@@ -983,6 +984,10 @@ HostArg = Annotated[
         metavar="HOST[:PORT]",
     ),
 ]
+UploadJournalOpt = Annotated[
+    bool, typer.Option("--upload-journal", help="Remember uncertain hub uploads across restarts.")
+]
+
 ServerUrlOpt = Annotated[
     str | None,
     typer.Option(
