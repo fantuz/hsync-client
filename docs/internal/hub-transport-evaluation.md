@@ -35,7 +35,7 @@ A full sync can later reconcile the two listings. The four-file experiment
 covered a hub process restart on the same storage. It did not test power loss
 or persistence of an unfinished client's state across process restarts.
 
-### If durable checkpoints become necessary
+### Client restart pilot
 
 For recovery across client restarts, persist a small per-file journal entry in
 the existing client state database **before the first ambiguous write**. Key it
@@ -51,7 +51,8 @@ chunk digest. Publish the final version only after checking its full digest.
 The present multipart handler may have no checkpoint for an interrupted
 initial request. It currently re-reads the existing prefix when appending, so a
 fixed-size chunk protocol would also need to avoid repeatedly hashing that
-prefix. This journal and chunk protocol are a design proposal.
+prefix. The [client restart pilot](hub-journal-pilot.md) exercises the journal separately
+from the sync engine. The chunk protocol remains a proposal.
 
 ## HTTP/2 upload windows
 

@@ -76,6 +76,7 @@ cross-network rendezvous on top of it.
 - [Auto-tuning internals](internal/autotune.md) — environment-adaptive defaults.
 - [Developer Guide](internal/developer.md) — for contributors.
 - [Test Suite Guide](internal/testing.md) — test structure, fixtures, cross-project testing.
+- [Client restart and upload journal measurements](internal/hub-journal-pilot.md) — recovery after process termination and the cost of durable writes.
 - [Hub transfer recovery and HTTP/2 / HTTP/3 measurements](internal/hub-transport-evaluation.md) — interrupted transfers, receive windows and concurrent downloads.
 - [Stress Test Plan](internal/stress-test-plan.md) — load/replication stress harness for p2p and server mode (design + resume checklist).
 - [Relay Rendezvous Plan](internal/relay-rendezvous-plan.md) — public third-party rendezvous services as a rendezvous alternative: feasibility study, go/no-go gates and the measurement-harness spec (plan only, not implemented).
