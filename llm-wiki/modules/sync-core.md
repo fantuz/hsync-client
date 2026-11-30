@@ -518,6 +518,24 @@ caller falls back to a full transfer.
 | escaping-symlink upload guard | `upload_file` `transfer.py` | refuses (before any hashing/read) a symlink whose target escapes `LOCAL_BUCKET` via `is_safe_symlink_target` (realtime watch/LAN path; the reconcile routes links structurally instead — see symlink replication below). Emits `security_rejected` |
 | `upload_symlink` / `download_symlink` / `materialize_symlink_local` | `transfer.py` (symlink section) | **Structural replication**: `upload_symlink` POSTs `(path, target)` to `/symlinks` (central server AND p2p master — same surface, transport-agnostic); an ABSOLUTE local target is relativized against the link's parent via `hsync_common.wire_symlink_target` (rsync `munge` semantics: the sender's absolute paths must never reach peers; escaping targets → security_rejected). `download_symlink` → `materialize_symlink_local` recreates the LINK locally (confined `resolve_within(..., resolve_final=False)`, target validated `is_safe_symlink_target`), replacing an existing file/link but refusing a non-empty directory. `upload_file` is never used for links in the reconcile path |
 
+**Full-length filenames (transfer artifacts)**: every sibling artifact a transfer
+writes — the download `.part`, the delta `.delta.part` and its parked `.lit`
+payload — is named by `transfer_sidecar`
+(`hsync-common/hsync_common/transfer_paths.py::transfer_sidecar`). A filename at
+the 255-byte component limit therefore stays downloadable: the artifact becomes
+`.<digest><suffix>.part.part` in the same directory (internal, so the scan and
+the leftover sweep ignore it) instead of `<final><suffix>`, which the filesystem
+refuses with `ENAMETOOLONG`. The download gate measures those bounded names
+(`hsync_client/transfer.py::download_file`), so a legal name is never skipped for
+an artifact it no longer carries, and `_cleanup_partial_files` recognises both
+shapes through `is_partial_file`.
+
+One artifact keeps the readable shape on purpose: the case-only rename marker
+(`hsync_client/sync.py::_RENAME_TEMP_SUFFIX`) must be reversible by the startup
+sweep, so a name whose marker would exceed the component limit is skipped with a
+warning (the stored spelling keeps its current form) instead of gaining a digest
+the sweep could not invert.
+
 After `_wait_for_stable_file` succeeds, `upload_file` snapshots
 `(size, st_mtime_ns)` before the wait and compares it after. If both match and
 the `File` already carries a digest (watcher / reconcile scan), that digest is

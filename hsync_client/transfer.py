@@ -49,6 +49,7 @@ from hsync_common.path_validation import (
 )
 from hsync_common.permissions import mode_to_octal
 from hsync_common.text import escape_loguru_markup, safe_json_for_log
+from hsync_common.transfer_paths import transfer_sidecar
 from loguru import logger as log
 from requests import RequestException
 from requests.exceptions import SSLError
@@ -585,14 +586,16 @@ def download_file(
 
     # Check the names actually written: the final path and the .part /
     # .delta.part / .delta.part.lit temporaries the transfer opens (and parks)
-    # before the atomic commit.
+    # before the atomic commit. ``transfer_sidecar`` bounds each artifact, so a
+    # filename at the component limit is never skipped for a suffix it no longer
+    # carries.
     if not all(
-        local_path_length_ok(CONFIG.get("LOCAL_BUCKET", ""), f"{file.filepath}{suffix}")
-        for suffix in (
-            "",
-            PARTIAL_DOWNLOAD_SUFFIX,
-            PARTIAL_DELTA_SUFFIX,
-            PARTIAL_DELTA_LIT_SUFFIX,
+        local_path_length_ok(CONFIG.get("LOCAL_BUCKET", ""), name)
+        for name in (
+            file.filepath,
+            transfer_sidecar(file.filepath, PARTIAL_DOWNLOAD_SUFFIX),
+            transfer_sidecar(file.filepath, PARTIAL_DELTA_SUFFIX),
+            transfer_sidecar(file.filepath, PARTIAL_DELTA_LIT_SUFFIX),
         )
     ):
         log.warning(
@@ -1116,7 +1119,7 @@ def _prepare_download_target(file: File) -> _DownloadTarget | None:
     Path(full_save_path).parent.mkdir(parents=True, exist_ok=True)
     return _DownloadTarget(
         full_save_path=full_save_path,
-        partial_file_path=f"{full_save_path}{PARTIAL_DOWNLOAD_SUFFIX}",
+        partial_file_path=transfer_sidecar(full_save_path, PARTIAL_DOWNLOAD_SUFFIX),
         dest_existed=Path(full_save_path).exists(),
         dest_marker=deletion_marker_snapshot(full_save_path),
     )
@@ -1693,7 +1696,9 @@ def _download_file_attempt(
             except _PeerSourceFailure as exc:
                 if exc.discard_partial:
                     dest = _local_dest_path(file)
-                    if dest is None or not _discard_partial(f"{dest}{PARTIAL_DOWNLOAD_SUFFIX}"):
+                    if dest is None or not _discard_partial(
+                        transfer_sidecar(dest, PARTIAL_DOWNLOAD_SUFFIX)
+                    ):
                         return
                 source_resolver.record_failure(source, exc.kind, retry_after_s=exc.retry_after_s)
                 log.debug(f'Peer source {source.cid} failed for "{file.filepath}": {exc}')

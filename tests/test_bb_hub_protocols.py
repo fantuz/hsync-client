@@ -216,7 +216,7 @@ def edge(tmp_path, restartable_live_server, bb_restartable_bucket, batch_gate):
             print(log.read_text(encoding="utf-8")[-4000:])
 
 
-def _sync(hub, base, flag, directory, bucket, direction):
+def _sync(hub, base, flag, directory, bucket, direction, *extra_flags):
     client = Path(sys.executable).with_name("hsync.exe" if os.name == "nt" else "hsync")
     env = {k: v for k, v in os.environ.items() if not k.startswith("HSYNC_")}
     env.update(
@@ -250,6 +250,7 @@ def _sync(hub, base, flag, directory, bucket, direction):
             "--no-delta",
             "--min-free-disk-space",
             "0",
+            *extra_flags,
         ],
         capture_output=True,
         text=True,
@@ -346,7 +347,7 @@ def test_hub_transfers(tmp_path, restartable_live_server, bb_restartable_bucket,
     sample = isolated / "receipt.bin"
     sample.write_bytes(b"commit before reply")
     os.utime(sample, (time.time() - 60,) * 2)
-    _sync(hub, base, flag, isolated, LOST_BUCKET, "upload-only")
+    _sync(hub, base, flag, isolated, LOST_BUCKET, "upload-only", "--upload-journal")
     lost_files = f"/api/v1/buckets/{LOST_BUCKET}/files"
     (post,) = _access_log(access, "POST", lost_files)
     (probe,) = _access_log(access, "GET", lost_files + "/upload-status")

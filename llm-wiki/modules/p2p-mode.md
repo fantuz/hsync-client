@@ -670,6 +670,14 @@ upload branch is a retryable outcome that re-probes and resumes, and the
 terminal `transfer_failed` is published once the retries are exhausted
 (`hsync_client/transfer.py::_upload_file_attempt`).
 
+The artifact a received upload appends to is named by `transfer_sidecar`
+(`hsync-common/hsync_common/transfer_paths.py::transfer_sidecar`) in both
+`hsync_client/p2p_server.py::P2PEndpointMixin._open_upload_destination` and
+`hsync_client/p2p_server.py::P2PEndpointMixin._handle_upload_status`: a 255-byte
+filename keeps a bounded `.<digest>.part.part` sibling, so the first chunk, a
+resumed chunk and the status probe all resolve the same path where `<final>.part`
+could not exist.
+
 **The serving role reports its own transfers** on the structured UI-event
 channel, so a client that starts first (and is therefore the master) shows the
 same activity the syncing side always showed: `progress` samples while it

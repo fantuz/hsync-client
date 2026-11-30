@@ -15,6 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file status before resending.
 
 - Add opt-in restart recovery for interrupted hub uploads with `hsync server --upload-journal`.
+
+### Changed
+
+- Group multipart metadata writes, reuse directory walk results and remove the extra delay between file stability checks.
+
+## [1.2.0]
+
+### Added
+
 - A sync trash: a deletion applied by the cycle moves the file into a
   device-local store (`<state dir>/trash`, `--trash-dir`) instead of unlinking
   it, kept for `--trash-retention` days (30 by default) under a
@@ -60,7 +69,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Group multipart metadata writes, reuse directory walk results and remove the extra delay between file stability checks.
 - The offline-deletion mint records its markers in one batch: one store
   resolution and one installation counter write for the whole wave instead of
   one per marker, so a bulk deletion converges several times faster.
@@ -83,6 +91,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by content.
 ### Fixed
 
+- A filename at the 255-byte component limit syncs end to end: the download
+  `.part`, the delta `.delta.part`/`.part.lit` artifacts and the P2P master's
+  received upload plus `upload-status` use the shared bounded artifact name
+  (`hsync_common.transfer_paths`), instead of appending a suffix the filesystem
+  refuses (`ENAMETOOLONG`). The download gate measures the bounded names too, so
+  a legal filename is no longer skipped for an artifact it no longer carries.
 - The clock-authority probe now sends the credential it already holds
   (`REQUEST_HEADERS`), so a p2p master's authenticated `/api/v1/time` answers
   200 instead of 401: the coarse rendezvous offset is refined by the master's

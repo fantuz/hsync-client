@@ -36,7 +36,11 @@ from typing import cast
 from uuid import uuid4
 
 import zstandard as zstd
-from hsync_common.constants import CHUNK_SIZE_SMALL, PARTIAL_DELTA_SUFFIX
+from hsync_common.constants import (
+    CHUNK_SIZE_SMALL,
+    PARTIAL_DELTA_LIT_SUFFIX,
+    PARTIAL_DELTA_SUFFIX,
+)
 from hsync_common.delta import (
     MISMATCH_HASH,
     MISMATCH_SIZE,
@@ -55,6 +59,7 @@ from hsync_common.models.delta import (
     sanitize_signature_list,
 )
 from hsync_common.models.file import File
+from hsync_common.transfer_paths import transfer_sidecar
 from loguru import logger as log
 
 from hsync_client.compression import (
@@ -469,8 +474,8 @@ def download_file_delta(file: File, ctx: DeltaDownloadContext) -> None:
         raise DeltaTransferError(str(body.get("reason") or "not worthwhile"))
     new_sha256, new_size, ops, data_uri = _parse_delta_instructions(body)
 
-    part_path = f"{ctx.local_path}{PARTIAL_DELTA_SUFFIX}"
-    payload_path = f"{part_path}.lit"
+    part_path = transfer_sidecar(ctx.local_path, PARTIAL_DELTA_SUFFIX)
+    payload_path = transfer_sidecar(ctx.local_path, PARTIAL_DELTA_LIT_SUFFIX)
     # Both artifacts are written over the network below: mark them in flight so
     # the sync cycle's leftover sweep cannot delete a rebuild mid-apply.
     register_inflight_partial(part_path)

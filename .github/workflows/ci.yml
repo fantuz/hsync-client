@@ -32,7 +32,8 @@ jobs:
           path: hsync-client
 
       # Path dependency: ../hsync-common must sit next to this repo.
-      # The shared dependency is public, including for fork PRs.
+      # hsync-common is public, so the job's own GITHUB_TOKEN reads it; the
+      # checkout does not persist credentials for later Git commands.
       - name: Checkout hsync-common
         uses: actions/checkout@v7.0.1
         with:
@@ -144,7 +145,7 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           repository: albertsdk/hsync-common
-          ref: b7dda2caf124322a3d65c97505efca17c2eadd12
+          ref: 455c5c2ad98dd23061823788f2f0b0e8ad371d69
           path: hsync-common
           persist-credentials: false
 
@@ -152,7 +153,7 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           repository: albertsdk/hsync-server
-          ref: 7b9326a2a6656b7997b2535c4d397671efbc6683
+          ref: 0832271aa4a0416c00b4751e0bd842c445f56c34
           path: hsync-server
           persist-credentials: false
 

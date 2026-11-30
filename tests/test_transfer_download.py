@@ -12,12 +12,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 from hsync_common.constants import PARTIAL_DOWNLOAD_SUFFIX
 from hsync_common.models.file import File
+from hsync_common.path_validation import is_internal_name
 from requests import RequestException
 
 from hsync_client.events import UiEventName
 from hsync_client.exceptions import DeclaredSizeMismatchError, PermanentDownloadError
 from hsync_client.p2p_sources import P2PPeerSource, PeerFailureKind
-from hsync_client.transfer import _parse_retry_after, download_file
+from hsync_client.transfer import _parse_retry_after, _prepare_download_target, download_file
 
 
 class TestDownloadFile:
@@ -1415,3 +1416,53 @@ class TestRetryAfterParsing:
     )
     def test_only_a_non_negative_delay_seconds_is_accepted(self, header, expected):
         assert _parse_retry_after(header) == expected
+
+
+class TestFullLengthNames:
+    """A 255-byte filename stays downloadable: every artifact is bounded."""
+
+    NAME = "d" * 251 + ".bin"  # exactly the 255-byte component limit
+
+    def _config(self, bucket: Path) -> dict:
+        return {
+            "API": {"buckets": "http://localhost:8000/api/v1/buckets"},
+            "REMOTE_BUCKET": "test",
+            "REQUEST_HEADERS": {"X-API-Key": "test"},
+            "LOCAL_BUCKET": str(bucket),
+            "TRANSFER_RETRY_ATTEMPTS": 1,
+        }
+
+    def test_the_download_target_uses_a_compact_partial(self, tmp_path):
+        file = File(filepath=self.NAME, sha256sum="a" * 64, size=10)
+
+        with patch("hsync_client.transfer.CONFIG", self._config(tmp_path)):
+            target = _prepare_download_target(file)
+
+        assert target is not None
+        partial = Path(target.partial_file_path)
+        assert partial.parent == tmp_path
+        assert is_internal_name(partial.name)
+        assert len(partial.name.encode()) <= 255
+        assert partial != Path(f"{tmp_path / self.NAME}{PARTIAL_DOWNLOAD_SUFFIX}")
+
+    def test_the_path_gate_measures_the_bounded_names(self, tmp_path, monkeypatch):
+        """A legal name is never skipped for a suffix ``transfer_sidecar`` removes.
+
+        The gate models a platform enforcing the 255-byte component limit: with
+        the legacy ``<name>.part`` the file would be skipped outright.
+        """
+        file = File(filepath=self.NAME, sha256sum="a" * 64, size=10)
+
+        def component_limited(path: str) -> bool:
+            return all(len(part.encode()) <= 255 for part in Path(path).parts)
+
+        monkeypatch.setattr("hsync_client.utils.paths.absolute_path_length_ok", component_limited)
+        with (
+            patch("hsync_client.transfer.CONFIG", self._config(tmp_path)),
+            patch("hsync_client.transfer.get") as mock_get,
+            patch("hsync_client.transfer.get_ssl_verify", return_value=False),
+        ):
+            mock_get.side_effect = RequestException("Connection error")
+            download_file(file)
+
+        mock_get.assert_called_once()
