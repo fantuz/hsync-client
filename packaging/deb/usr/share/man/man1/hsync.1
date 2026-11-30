@@ -1,7 +1,7 @@
 .\" Man page for HSYNC - file synchronization client
 .\" =====================================================================
 
-.TH HSYNC 1 "2026-11-29" "hsync 1.2.0-rc.1" "User Commands"
+.TH HSYNC 1 "2026-11-30" "hsync 1.2.0-rc.1" "User Commands"
 .
 .\" ---------------------------------------------------------------------
 .SH NAME
@@ -336,6 +336,10 @@ Disable auto-tuning of timeout, retry, and concurrency. When set, the
 client uses static defaults for all auto-tunable parameters instead of
 deriving them from the runtime environment. Equivalent to setting
 .BR HSYNC_AUTOTUNE=false .
+.TP
+.B \-\-http2
+Server mode only. Offer HTTP/2 to the HTTPS hub for concurrent REST requests.
+The default is HTTP/1.1. If the hub selects HTTP/1.1 the transfer continues.
 .TP
 .BR \-\-http\-timeout =\fISEC\fP
 HTTP request timeout in seconds. When auto-tuning is enabled (default), the

@@ -100,6 +100,7 @@ P2P_ONLY_OPTIONS = frozenset(
 SERVER_ONLY_OPTIONS = frozenset(
     {
         "api_key_fd",
+        "http2",
         "server_fingerprint",
         "server_url",
         "server_tofu",

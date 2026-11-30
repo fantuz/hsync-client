@@ -17,6 +17,7 @@ from hsync_common.disk import check_free_space
 from hsync_common.endpoint import HostPort, url_host_port
 from hsync_common.format import format_bytes
 from hsync_common.ignore import IgnoreMatcher, set_active_matcher
+from hsync_common.protocol.rest import REST_HEALTH_PATH
 from hsync_common.runtime import runtime_summary
 
 from hsync_client.asyncio_utils import is_event_loop_teardown_error
@@ -576,6 +577,13 @@ def _check_server_connectivity(
     from requests import get as http_get
     from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
+    verify: bool | str = verify_ssl
+    if CONFIG.get("HTTP2_HUB"):
+        from hsync_client.utils.http import get_http_session, get_ssl_verify
+
+        http_get = get_http_session().get
+        verify = get_ssl_verify()
+
     max_attempts = int(
         CONFIG.get("CONNECTIVITY_RETRY_ATTEMPTS", CONNECTIVITY_RETRY_ATTEMPTS_DEFAULT)
     )
@@ -598,9 +606,9 @@ def _check_server_connectivity(
     def _do_health_check() -> int:
         """Perform health check request (decorated with retry)."""
         response = http_get(
-            f"{server_url}/api/v1/health",
+            f"{server_url}{REST_HEALTH_PATH}",
             timeout=timeout,
-            verify=verify_ssl,
+            verify=verify,
         )
         return response.status_code
 

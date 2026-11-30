@@ -813,6 +813,9 @@ def server_trust_fingerprint(hostname: HostArg) -> None:
 @app.command()
 def server(
     bucket: BucketOpt,
+    http2: Annotated[
+        bool, typer.Option("--http2", help="Negotiate HTTP/2 for HTTPS hub transfers.")
+    ] = False,
     server_url: ServerUrlOpt = None,
     insecure: InsecureOpt = False,
     ca_cert: CaCertOpt = None,

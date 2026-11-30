@@ -23,7 +23,13 @@ fail (disconnect). Server side: [websocket.md](https://github.com/albertsdk/hsyn
 
 ## REST transport (`utils/http.py`)
 
-All REST calls go through a single pinned/configured `requests.Session`:
+Transfer workers reuse their own configured `requests.Session`. In server mode
+`--http2` mounts `hsync_client/hub_http2.py::HubAdapter` on the HTTPS hub
+origin. The adapter shares a connection pool across workers with the same TLS
+policy. A pinned connection checks the leaf before sending the request.
+See [server configuration](../../docs/configuration-server.md#http2-for-hub-transfers).
+
+Session helpers:
 
 | Symbol | Location | Role |
 | ------ | -------- | ---- |

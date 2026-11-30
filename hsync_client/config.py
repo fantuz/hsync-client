@@ -1005,6 +1005,7 @@ class HsyncConfig(TypedDict):
     LOGFILE: str | None
     # Skip SSL verification flag
     NO_VERIFY_SSL: bool
+    HTTP2_HUB: NotRequired[str | None]
     # Custom CA certificate path (optional)
     CA_CERT: str | None
     # Quiet mode flag
