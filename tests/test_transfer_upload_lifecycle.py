@@ -603,7 +603,7 @@ class TestUploadTerminalEvents:
         monkeypatch.setattr(transfer_mod, "prepare_delta_upload", lambda *a, **k: None)
         monkeypatch.setattr(transfer_mod, "post", MagicMock(side_effect=FileNotFoundError("gone")))
 
-        transfer_mod._upload_file_attempt(file)
+        assert transfer_mod.upload_file(file, check_size=False) is False
 
         assert [event for event, _ in emitted] == [transfer_mod.UiEventName.transfer_failed]
         assert emitted[0][1]["op"] == "upload"

@@ -2806,9 +2806,9 @@ def _upload_file_attempt(
     Perform a single upload attempt with resume support.
 
     Transient failures are raised (``RequestException`` for connection-level
-    errors, ``ServerError`` for 5xx) so the caller's retry policy can react;
-    permanent local errors (missing file, permission denied) are logged and
-    swallowed.
+    errors, ``ServerError`` for 5xx) so the caller can retry. A permanent
+    local error raises ``PermanentUploadError``. The dispatcher reports one
+    terminal failure and retains any outstanding journal entry.
 
     Args:
         file: File object to upload.
