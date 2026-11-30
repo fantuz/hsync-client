@@ -31,9 +31,15 @@ LOST_BUCKET = "lost-receipt"
 class _BatchGate(BaseHTTPRequestHandler):
     """Release a batch only when every client worker has reached Caddy."""
 
+    protocol_version = "HTTP/1.1"
+
     def do_GET(self):
+        path = urlsplit(self.path).path
+        if path.endswith("/files/download"):
+            self._truncate_download()
+            return
         try:
-            self.server.batches[urlsplit(self.path).path].wait()
+            self.server.batches[path].wait()
         except threading.BrokenBarrierError:
             self.send_error(504, "Fewer than 16 simultaneous transfers reached Caddy")
         else:
@@ -43,13 +49,37 @@ class _BatchGate(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
+    def _truncate_download(self):
+        """Drop the origin connection after a prefix reaches the real client."""
+        hub = self.server.hub
+        headers = {"Authorization": self.headers["Authorization"], "Accept-Encoding": "identity"}
+        with requests.get(
+            hub.base_url + self.path, headers=headers, verify=hub.cert_file, timeout=10, stream=True
+        ) as response:
+            response.raise_for_status()
+            self.send_response(response.status_code)
+            for name in ("Content-Type", "Content-Length"):
+                self.send_header(name, response.headers[name])
+            self.end_headers()
+            self.wfile.write(response.raw.read(PREFIX_SIZE))
+            self.wfile.flush()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if self.server.partial.exists() and self.server.partial.stat().st_size:
+                    break
+                time.sleep(0.02)
+        # Closing an incomplete HTTP/1.1 body makes Caddy reset the stream.
+        self.close_connection = True
+
 
 @pytest.fixture
-def batch_gate():
+def batch_gate(tmp_path, restartable_live_server):
     class GateServer(ThreadingHTTPServer):
         request_queue_size = 32
 
     with GateServer(("127.0.0.1", 0), _BatchGate) as server:
+        server.hub = restartable_live_server
+        server.partial = tmp_path / "destination" / "payload-00.bin.part"
         server.batches = {
             path: threading.Barrier(WORKERS, timeout=25) for path in ("/uploads", "/downloads")
         }
@@ -121,12 +151,8 @@ def edge(tmp_path, restartable_live_server, bb_restartable_bucket, batch_gate):
         not header Range *
     }}
     handle @truncated {{
-        reverse_proxy {hub.base_url} {{
-            import origin
-            header_up Range "bytes=0-{PREFIX_SIZE - 1}"
-            header_down -Content-Range
-            header_down Content-Length {FILE_SIZE}
-            replace_status 200
+        reverse_proxy {batch_gate} {{
+            flush_interval -1
         }}
     }}
     handle @lost {{

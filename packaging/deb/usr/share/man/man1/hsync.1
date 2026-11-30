@@ -110,6 +110,9 @@ This option is mandatory.
 .\" --- Server subcommand ---
 .SS Server subcommand
 .TP
+.B \-\-upload\-journal
+Remember pending content uploads in the local state database. On restart, verify the source and ask the hub before resending. Disabled by default.
+.TP
 .BI \-\-server\-url\fP= URL
 Sync-server URL: a full
 .I https://

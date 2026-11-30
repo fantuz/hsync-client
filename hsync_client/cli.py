@@ -95,6 +95,7 @@ from hsync_client.cli_options import (
     TrashMaxSizeOpt,
     TrashOpt,
     TrashRetentionOpt,
+    UploadJournalOpt,
     UpnpOpt,
     VerboseOpt,
     _build_rendezvous_server_pins,
@@ -820,6 +821,7 @@ def server(
         bool, typer.Option("--http3", help="Require HTTP/3 over QUIC for hub REST transfers.")
     ] = False,
     server_url: ServerUrlOpt = None,
+    upload_journal: UploadJournalOpt = False,
     insecure: InsecureOpt = False,
     ca_cert: CaCertOpt = None,
     server_fingerprint: ServerFingerprintOpt = None,

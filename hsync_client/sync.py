@@ -10,6 +10,7 @@ file comparison, action determination, and sync execution.
 
 import asyncio
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -19,6 +20,7 @@ from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from errno import EACCES, EBUSY, EIO, ENOENT
+from itertools import batched, chain
 from os import cpu_count, walk
 from os.path import basename
 from pathlib import Path
@@ -42,6 +44,7 @@ from hsync_common.models.dir import Dir, is_hidden_dir
 from hsync_common.models.file import (
     File,
     invalidate_sha256_cache,
+    is_hidden_file,
     is_partial_file,
 )
 from hsync_common.models.sentinel import ensure_sentinel as common_ensure_sentinel
@@ -105,6 +108,7 @@ from hsync_client.p2p_sources import P2PCandidateMap, P2PSourceResolver
 from hsync_client.retry import retry_on_network_error
 from hsync_client.state_backend import local_cid
 from hsync_client.trash import TrashStore, delete_local_file, store_for_folder
+from hsync_client.upload_journal import GROUP_SIZE, UploadIntent, UploadJournal
 from hsync_client.utils import (
     classify_connection_error,
     get_permissions,
@@ -1492,6 +1496,11 @@ async def sync(
         offset_store.begin_epoch()
         _cycle_preflight()
 
+        journal = None if p2p_mode else UploadJournal.configured()
+        pending = journal.pending() if journal is not None else []
+        for row in pending:
+            # The source may have been rewritten with the same size and mtime.
+            invalidate_sha256_cache(os.path.join(CONFIG["LOCAL_BUCKET"], row.path))
         local_files, remote_files = _collect_listings(inventory_observer)
         local_files, remote_files = _drop_case_collisions(local_files, remote_files)
 
@@ -1499,7 +1508,11 @@ async def sync(
 
         # Determine what actions need to be taken
         sync_actions = get_sync_actions(
-            remote_files, local_files, p2p_mode=p2p_mode, tombstones=tombstones
+            remote_files,
+            local_files,
+            p2p_mode=p2p_mode,
+            tombstones=tombstones,
+            **({"pending_upload": journal.for_path} if journal is not None else {}),
         )
 
         # A fresh sync cycle starts — clear the per-cycle skip-set of
@@ -1512,6 +1525,8 @@ async def sync(
         _retain_merge_bases(local_files, existing_paths)
 
         partition = _partition_sync_actions(sync_actions)
+        if journal is not None and pending:
+            journal.retire_agreed(pending, local_files, remote_files)
         downloads = partition.downloads
         uploads = partition.uploads
         permission_uploads = partition.permission_uploads
@@ -1563,6 +1578,7 @@ async def sync(
                 inventory_observer,
                 source_resolver,
                 source_candidates,
+                **({"journal": journal} if journal is not None else {}),
             )
 
         # Directory permission convergence: the authoritative peer's mode
@@ -1704,6 +1720,7 @@ async def _execute_parallel_transfers(
     inventory_observer: InventoryObserver = NOOP_INVENTORY_OBSERVER,
     source_resolver: P2PSourceResolver | None = None,
     source_candidates: P2PCandidateMap | None = None,
+    journal: UploadJournal | None = None,
 ) -> None:
     """
     Execute file transfers in parallel using a thread pool.
@@ -1741,7 +1758,11 @@ async def _execute_parallel_transfers(
     executor = _get_transfer_executor(max_concurrent)
 
     async def transfer_with_semaphore(
-        func: Callable[[File], bool], file: File, *, is_download: bool = False
+        func: Callable[[File], bool],
+        file: File,
+        *,
+        is_download: bool = False,
+        intent: UploadIntent | None = None,
     ) -> None:
         """Execute a transfer function with semaphore limiting."""
         async with semaphore:
@@ -1770,6 +1791,9 @@ async def _execute_parallel_transfers(
                     # the cycle does not report "completed successfully".
                     _count_transfer_failure(counters)
                     return
+                if intent is not None and not intent.confirmed:
+                    # The stability timer owns the deferred attempt.
+                    return
                 counters_key = "downloaded" if is_download else "uploaded"
                 stats[counters_key] = stats.get(counters_key, 0) + 1
                 file_size = file.size or 0
@@ -1796,17 +1820,44 @@ async def _execute_parallel_transfers(
 
     # Add upload tasks
     observed_upload = partial(upload_file, inventory_observer=inventory_observer)
-    tasks.extend(transfer_with_semaphore(observed_upload, file) for file in uploads)
+    if journal is None:
+        tasks.extend(transfer_with_semaphore(observed_upload, file) for file in uploads)
+    else:
+        group_slots = asyncio.Semaphore(1 + (max_concurrent + GROUP_SIZE - 1) // GROUP_SIZE)
+
+        async def upload_group(group: tuple[File, ...], active: UploadJournal) -> None:
+            async with group_slots:
+                try:
+                    intents = await asyncio.to_thread(active.prepare_group, group)
+                except (OSError, sqlite3.Error, ValueError) as exc:
+                    stats["failed"] = stats.get("failed", 0) + len(group)
+                    log.error(f"Could not journal {len(group)} uploads: {exc}")
+                    return
+                await asyncio.gather(
+                    *(
+                        transfer_with_semaphore(
+                            partial(observed_upload, journal_intent=row, journal=active),
+                            file,
+                            intent=row,
+                        )
+                        for file, row in zip(group, intents, strict=True)
+                    )
+                )
+                try:
+                    await asyncio.to_thread(
+                        active.finish, (row for row in intents if row.confirmed)
+                    )
+                except (OSError, sqlite3.Error) as exc:
+                    _count_transfer_failure(counters)
+                    log.error(f"Could not retire confirmed uploads from the journal: {exc}")
+
+        groups = batched(uploads, GROUP_SIZE)  # noqa: B911 - Python 3.12
+        tasks.extend(upload_group(group, journal) for group in groups)
 
     # Permission-only uploads skip the content dedup on the peer (same-SHA
     # branch applies the new mode); they re-use the same upload machinery.
-    if permission_uploads:
-        perm_upload = partial(
-            upload_file,
-            permissions_only=True,
-            inventory_observer=inventory_observer,
-        )
-        tasks.extend(transfer_with_semaphore(perm_upload, file) for file in permission_uploads)
+    perm_upload = partial(upload_file, permissions_only=True, inventory_observer=inventory_observer)
+    tasks.extend(transfer_with_semaphore(perm_upload, file) for file in permission_uploads or ())
 
     # Execute all transfers concurrently
     if tasks:
@@ -1889,11 +1940,16 @@ def ensure_hsynckeep_files() -> None:
     content, so they neither block a creation nor survive one.
     """
     local_bucket = CONFIG["LOCAL_BUCKET"]
-    for root, dirs, _files in walk(local_bucket):
-        # Skip hidden directories (same filter as get_files_local)
+    for root, dirs, files in walk(local_bucket):
+        has_marker = HSYNCKEEP_FILENAME in files
+        populated = any(
+            name != HSYNCKEEP_FILENAME and not is_hidden_file(name) for name in chain(files, dirs)
+        )
         dirs[:] = [d for d in dirs if not is_hidden_dir(d)]
-        prune_sentinel(root)
-        ensure_sentinel(root)
+        if populated and has_marker:
+            prune_sentinel(root)
+        elif not populated and not has_marker:
+            ensure_sentinel(root)
 
 
 # =============================================================================
@@ -3195,6 +3251,17 @@ def _resolve_permissions_only(
     return action, False
 
 
+def _version_for_listing(
+    local: File, remote: dict, pending_upload: Callable[[str], UploadIntent | None] | None
+) -> tuple[dict | None, str | None]:
+    version, base = sync_state.local_version_and_base(local.filepath or "", local.sha256sum)
+    if pending_upload and base and local.sha256sum != remote.get("sha256sum"):
+        intent = pending_upload(remote["filepath"])
+        if intent is not None:
+            base = intent.agreed_base(base)
+    return version, base
+
+
 def _actions_from_remote(
     remote_files: list[dict],
     local_files: list[dict],
@@ -3202,6 +3269,7 @@ def _actions_from_remote(
     tombstones: dict[str, dict],
     persist_state: bool,
     direction: str,
+    pending_upload: Callable[[str], UploadIntent | None] | None = None,
 ) -> tuple[list[SyncAction], set[str]]:
     """Classify the remote listing against local state.
 
@@ -3255,7 +3323,7 @@ def _actions_from_remote(
             # differs from the stored base, so the advertised version is
             # causally honest without destroying the recorded common ancestor.
             # Persistence happens only after a successful sync (merge_and_record).
-            eff, base_hash = sync_state.local_version_and_base(abs_local, local_file.sha256sum)
+            eff, base_hash = _version_for_listing(local_file, remote_file_info, pending_upload)
             local_vclock = eff["vclock"] if eff else None
             local_corrected = eff.get("corrected_mtime", 0) if eff else 0
             # Extract the remote advertised version (absent ⇒ empty clock).
@@ -3424,6 +3492,7 @@ def get_sync_actions(
     p2p_mode: bool = False,
     tombstones: dict[str, dict] | None = None,
     persist_state: bool = True,
+    pending_upload: Callable[[str], UploadIntent | None] | None = None,
 ) -> list[SyncAction]:
     """
     Determine sync actions by comparing local and remote file lists.
@@ -3448,6 +3517,8 @@ def get_sync_actions(
             mutated — ``merge_and_record`` on in-sync files is skipped so the
             installation ``state DB`` stays unchanged. Comparison is always pure
             via ``local_version_for_compare``.
+        pending_upload: Scoped lookup for an upload that may have advertised its
+            local clock and digest before obtaining a hub acknowledgement.
 
     Returns:
         List of SyncAction objects describing required operations.
@@ -3471,6 +3542,7 @@ def get_sync_actions(
         tombstones=tombstones,
         persist_state=persist_state,
         direction=_direction,
+        pending_upload=pending_upload,
     )
 
     # Find local files not present on remote
@@ -3739,6 +3811,7 @@ def _replace_local_with_remote(
     file_data: File,
     inventory_observer: InventoryObserver,
     source_resolver: P2PSourceResolver | None,
+    pending: UploadIntent | None = None,
 ) -> None:
     """Content differs: decide via the causal matrix (ADR-0022), then download."""
     # The remote side is the advertised version (if any) on the event's src
@@ -3750,6 +3823,8 @@ def _replace_local_with_remote(
     base_hash = None
     if file.filepath:
         eff, base_hash = sync_state.local_version_and_base(file.filepath, file.sha256sum)
+        if pending is not None:
+            base_hash = pending.agreed_base(base_hash)
         local_vclock = eff["vclock"] if eff else None
         local_corrected = eff.get("corrected_mtime", 0) if eff else 0
     local_corrected, remote_corrected, mtime_uncertainty = _chronological_inputs(
@@ -3767,7 +3842,9 @@ def _replace_local_with_remote(
     )
     # conflict_upload: local wins tie-break — skip the download; the local change
     # is uploaded on the next reconcile. No conflict copy is saved.
-    if decision is SyncDecision.conflict_upload:
+    if decision is SyncDecision.conflict_upload or (
+        pending is not None and decision is SyncDecision.upload
+    ):
         log.debug(
             'Causal conflict for "{}": local wins tie-break, skipping '
             "download (will upload on next reconcile)",
@@ -3871,8 +3948,14 @@ def update_file(
         )
         return
 
+    journal = UploadJournal.configured()
+    pending = journal.for_path(data["filepath"]) if journal is not None else None
+    if pending is not None:
+        invalidate_sha256_cache(file_data.filepath)
     file = File.get(file_data.filepath)
     if file and file.sha256sum != file_data.sha256sum:
-        _replace_local_with_remote(file, data, file_data, inventory_observer, source_resolver)
+        _replace_local_with_remote(
+            file, data, file_data, inventory_observer, source_resolver, pending
+        )
     elif file is not None:
         _converge_identical_content(file, data, file_data, inventory_observer)

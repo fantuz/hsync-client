@@ -71,6 +71,7 @@ class EndpointOptions:
     p2p_quic: bool | None = None
     http2: bool = False
     http3: bool = False
+    upload_journal: bool = False
 
 
 @dataclass(frozen=True, slots=True)

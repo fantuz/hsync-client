@@ -13,6 +13,7 @@ import hmac
 import math
 import os
 import re
+import sqlite3
 import threading
 from collections.abc import Callable, Iterator, Sized
 from contextlib import suppress
@@ -107,6 +108,7 @@ from hsync_client.sync_state import (
     resolve_upload_version_fields,
 )
 from hsync_client.tombstones import deletion_marker_snapshot, destination_mutation_since
+from hsync_client.upload_journal import UploadIntent, UploadJournal
 from hsync_client.utils import (
     get_ssl_verify,
     get_throttle_delay,
@@ -342,29 +344,22 @@ def _build_multipart_streaming(
         f'filename="{safe_filename}"\r\n'
         f"Content-Type: {CONTENT_TYPE_OCTET_STREAM}\r\n\r\n"
     ).encode()
-    file_trailer = b"\r\n"
-    closing = f"--{boundary}--\r\n".encode()
+    preamble = b"".join((*field_parts, file_header))
+    trailer = f"\r\n--{boundary}--\r\n".encode()
 
-    content_length = (
-        sum(len(p) for p in field_parts)
-        + len(file_header)
-        + file_size
-        + len(file_trailer)
-        + len(closing)
-    )
+    content_length = len(preamble) + file_size + len(trailer)
     content_type = f"multipart/form-data; boundary={boundary}"
 
     def _generator():
-        yield from field_parts
-        yield file_header
+        yield preamble
         sent = 0
         with open(file_path, "rb") as fh:
             if offset > 0:
                 fh.seek(offset)
-            while True:
-                chunk = fh.read(_UPLOAD_CHUNK_SIZE)
+            while sent < file_size:
+                chunk = fh.read(min(_UPLOAD_CHUNK_SIZE, file_size - sent))
                 if not chunk:
-                    break
+                    raise PermanentUploadError("Source shrank during multipart upload")
                 yield chunk
                 sent += len(chunk)
                 if on_progress is not None:
@@ -373,8 +368,7 @@ def _build_multipart_streaming(
                     delay = get_throttle_delay(len(chunk), bandwidth_limit, "upload")
                     if delay > 0:
                         time_sleep(delay)
-        yield file_trailer
-        yield closing
+        yield trailer
 
     return _SizedStreamingBody(_generator(), content_length), content_type
 
@@ -1545,8 +1539,7 @@ def _stream_download_body(
             raise _PeerSourceFailure(_peer_transport_failure_kind(exc), str(exc)) from exc
         raise
     except PermissionError as exc:
-        log.error(f'Permission denied saving "{file.filepath}": {exc}')
-        return
+        raise DownloadError(f'Permission denied saving "{file.filepath}": {exc}') from exc
     except zstd.ZstdError as exc:
         if counter_holder[0] is not None:
             wire_bytes_holder[0] = counter_holder[0].bytes_read
@@ -1564,8 +1557,7 @@ def _stream_download_body(
             ) from exc
         raise DownloadError(f'Decompression failed for "{file.filepath}": {exc}') from exc
     except OSError as exc:
-        log.error(f'Error saving file "{file.filepath}": {exc}')
-        return
+        raise DownloadError(f'Error saving file "{file.filepath}": {exc}') from exc
     finally:
         response.close()
         _discard_partial_if(cleanup_partial, partial_file_path)
@@ -1849,7 +1841,7 @@ def _get_upload_status(
                 if isinstance(offset, int) and not isinstance(offset, bool):
                     if status == "new" and offset == 0:
                         return "new", 0
-                    if status == "resumable" and 0 <= offset < size:
+                    if status == "resumable" and (offset == 0 or 0 < offset < size):
                         return "resumable", offset
                     if status == "complete" and offset in (0, size):
                         return "complete", offset
@@ -1917,10 +1909,8 @@ def _wait_for_stable_file(file: File, from_closed: bool = False) -> bool:
     max_wait = CONFIG.get("MAX_WAIT_TIMEOUT", MAX_WAIT_TIMEOUT_DEFAULT)
     deadline = monotonic() + max_wait
     while not is_file_stable(file):
-        remaining = deadline - monotonic()
-        if remaining <= 0:
+        if monotonic() >= deadline:
             return False
-        time_sleep(min(1.0, remaining))
     return True
 
 
@@ -1929,6 +1919,8 @@ def _reschedule_upload(
     reschedules_left: int | None = None,
     permissions_only: bool = False,
     inventory_observer: InventoryObserver = NOOP_INVENTORY_OBSERVER,
+    journal_intent: UploadIntent | None = None,
+    journal: UploadJournal | None = None,
 ) -> None:
     """
     Defer an upload whose file never stabilized within the configured
@@ -1978,6 +1970,8 @@ def _reschedule_upload(
         "permissions_only": permissions_only,
         "inventory_observer": inventory_observer,
     }
+    if journal_intent is not None:
+        timer_kwargs.update(journal_intent=journal_intent, journal=journal)
     timer = threading.Timer(delay, upload_file, args=(file,), kwargs=timer_kwargs)
     timer.daemon = True
     timer.start()
@@ -2128,6 +2122,8 @@ def upload_file(
     permissions_only: bool = False,
     _reschedules_left: int | None = None,
     inventory_observer: InventoryObserver = NOOP_INVENTORY_OBSERVER,
+    journal_intent: UploadIntent | None = None,
+    journal: UploadJournal | None = None,
 ) -> bool:
     """
     Upload a file to the remote server with per-file retry/backoff.
@@ -2208,7 +2204,14 @@ def upload_file(
         if not _wait_for_stable_file(file, from_closed):
             # File never stopped being written within the wait window: defer the
             # upload instead of transferring a half-written file.
-            _reschedule_upload(file, _reschedules_left, permissions_only, inventory_observer)
+            _reschedule_upload(
+                file,
+                _reschedules_left,
+                permissions_only,
+                inventory_observer,
+                journal_intent,
+                journal,
+            )
             return True
 
         # Refresh metadata after the write is complete. Reuse the digest
@@ -2230,12 +2233,19 @@ def upload_file(
         log.debug(f'Written file: "{file.filepath}" ({format_bytes(file.size)})')
         inventory_observer.upsert(file)
 
-        return _dispatch_upload(file, permissions_only)
+    return _dispatch_upload(
+        file, permissions_only, journal_intent, journal, deferred=_reschedules_left is not None
+    )
 
-    return _dispatch_upload(file, permissions_only)
 
-
-def _dispatch_upload(file: File, permissions_only: bool) -> bool:
+def _dispatch_upload(
+    file: File,
+    permissions_only: bool,
+    journal_intent: UploadIntent | None = None,
+    journal: UploadJournal | None = None,
+    *,
+    deferred: bool = False,
+) -> bool:
     """Run the retry-wrapped upload attempt for an already-stabilized file.
 
     Returns ``False`` when the attempt fails after retries (the failure is also
@@ -2243,22 +2253,48 @@ def _dispatch_upload(file: File, permissions_only: bool) -> bool:
     """
     max_attempts, min_wait, max_wait = _transfer_retry_params()
     confirm_checkpoint = False
+    retire_here = journal_intent is None
 
     @retry_on_transient_transfer_error(max_attempts, min_wait, max_wait)
     def attempt() -> None:
         nonlocal confirm_checkpoint
         try:
+            if confirm_checkpoint:
+                source = resolve_within(CONFIG["LOCAL_BUCKET"], wire_relpath(file))
+                if (
+                    not source
+                    or not is_sha256_hex(file.sha256sum)
+                    or os.path.islink(file.filepath)
+                    or not os.path.isfile(source)
+                    or Path(source).stat().st_size != file.size
+                    or compute_sha256(source) != file.sha256sum
+                ):
+                    raise PermanentUploadError("Upload source changed before recovery")
             _upload_file_attempt(file, permissions_only, confirm_checkpoint=confirm_checkpoint)
         except (RequestException, ServerError):
-            confirm_checkpoint = bool(CONFIG.get("HTTP2_HUB") or CONFIG.get("HTTP3_HUB"))
+            confirm_checkpoint = CONFIG.get("P2P_MODE") is False
             raise
 
     try:
         # Serialize on the local path so the read does not race a
         # concurrent download/delete of the same file.
         with path_lock(file.filepath):
+            if journal_intent is None and not permissions_only:
+                journal = UploadJournal.configured()
+                if journal is not None:
+                    (journal_intent,) = journal.prepare([file])
+            if journal_intent is not None:
+                if not retire_here and (journal is None or not journal.owns(journal_intent)):
+                    raise PermanentUploadError("A newer upload superseded this queued transfer")
+                if (journal_intent.sha256, journal_intent.size) != (file.sha256sum, file.size):
+                    raise PermanentUploadError("Planned upload changed during its stability check")
+                confirm_checkpoint = journal_intent.recovering
             attempt()
-    except (RequestException, ServerError, PermanentUploadError) as exc:
+            if journal_intent is not None:
+                journal_intent.confirmed = True
+                if (retire_here or deferred) and journal is not None:
+                    journal.finish([journal_intent])
+    except (OSError, sqlite3.Error, ValueError, ServerError, PermanentUploadError) as exc:
         log.error(
             f'Upload failed after retries for "{file.filepath}": {escape_loguru_markup(str(exc))}'
         )
@@ -2495,7 +2531,7 @@ def _handle_upload_conflict_response(file: File, response) -> bool:
     """Handle a 409 upload response.
 
     Return True for an upload rejection and False when the remote already
-    holds the file. Keep legacy duplicate handling outside negotiated hub mode.
+    holds the file. P2P peers also use a plain duplicate response.
     """
     body = (response.text or "")[:500]
     lower = body.lower()
@@ -2510,8 +2546,7 @@ def _handle_upload_conflict_response(file: File, response) -> bool:
         isinstance(payload, dict) and payload.get("info") == "File already present"
     )
     if not duplicate and (
-        CONFIG.get("HTTP2_HUB")
-        or CONFIG.get("HTTP3_HUB")
+        CONFIG.get("P2P_MODE") is False
         or "superseded" in lower
         or "conflict_lost" in lower
         or "destination_changed" in lower
@@ -2635,7 +2670,7 @@ def _try_delta_upload(file: File, delta_ctx, t0: float) -> bool:
     try:
         upload_file_delta(file, delta_ctx)
     except (DeltaTransferError, OSError) as exc:
-        if isinstance(exc, RequestException) and (CONFIG.get("HTTP2_HUB") or CONFIG.get("HTTP3_HUB")):
+        if isinstance(exc, RequestException) and CONFIG.get("P2P_MODE") is False:
             raise  # A delta POST may already have committed. Confirm on retry.
         log.warning(f'Delta upload for "{file.filepath}" fell back to full transfer ({exc})')
         return False
@@ -2705,6 +2740,8 @@ def _upload_compressed(file: File, data: dict, headers: dict, uri: str, t0: floa
         headers["Content-Type"] = content_type
         response = _post_streaming_body(uri, headers, body)
         if response.status_code == 202:
+            if CONFIG.get("P2P_MODE") is False:
+                raise ServerError("Compressed upload was incomplete; checking the hub before retry")
             # The peer stored only part of the compressed frame; a compressed
             # upload is not resumable, so fall through to the standard upload. Drop
             # the form fields or the peer would try to zstd-decompress raw bytes
@@ -2769,9 +2806,9 @@ def _upload_file_attempt(
     Perform a single upload attempt with resume support.
 
     Transient failures are raised (``RequestException`` for connection-level
-    errors, ``ServerError`` for 5xx) so the caller's retry policy can react;
-    permanent local errors (missing file, permission denied) are logged and
-    swallowed.
+    errors, ``ServerError`` for 5xx) so the caller can retry. A permanent
+    local error raises ``PermanentUploadError``. The dispatcher reports one
+    terminal failure and retains any outstanding journal entry.
 
     Args:
         file: File object to upload.
@@ -2812,7 +2849,7 @@ def _upload_file_attempt(
                 return
             # A malformed delta/apply acknowledgement can follow a commit.
             # Check the hub before falling back to a full upload.
-            confirm_checkpoint = bool(CONFIG.get("HTTP2_HUB") or CONFIG.get("HTTP3_HUB"))
+            confirm_checkpoint = CONFIG.get("P2P_MODE") is False
 
         # Check for resumable upload. Permission-only uploads always probe (their
         # fast path depends on learning the peer already holds the content); small
@@ -2876,6 +2913,7 @@ def _upload_file_attempt(
         # Compress only a fresh, compressible upload when both sides enabled it.
         use_compression = (
             offset == 0
+            and not confirm_checkpoint
             and CONFIG.get("COMPRESSION_ENABLED", False)
             and CONFIG.get("SERVER_COMPRESSION_ENABLED", False)
             and should_compress(file.filepath, file.size, transfer_type="upload")
@@ -2884,12 +2922,10 @@ def _upload_file_attempt(
         if use_compression and _upload_compressed(file, data, headers, uri, t0):
             return
         _upload_standard(file, data, headers, uri, offset, t0)
-    except FileNotFoundError:
-        log.error(f'File not found: "{file.filepath}"')
-        _emit_transfer_failed("upload", file.filepath, "the local file disappeared while uploading")
-    except PermissionError:
-        log.error(f'Permission denied reading: "{file.filepath}"')
-        _emit_transfer_failed("upload", file.filepath, "permission denied reading the local file")
+    except FileNotFoundError as exc:
+        raise PermanentUploadError("the local file disappeared while uploading") from exc
+    except PermissionError as exc:
+        raise PermanentUploadError("permission denied reading the local file") from exc
 
 
 # =============================================================================

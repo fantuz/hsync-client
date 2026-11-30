@@ -340,6 +340,7 @@ def _build_config(
         "API_KEY": resolved_api_key,
         "CID": cid,
         "DRYRUN": dryrun,
+        "UPLOAD_JOURNAL": options.endpoints.upload_journal,
         "LOCAL_BUCKET": local_path,
         "LOGFILE": logfile,
         "NO_VERIFY_SSL": not verify_ssl,

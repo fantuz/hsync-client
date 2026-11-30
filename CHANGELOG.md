@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stays the default. After an interrupted upload the client checks the hub's
   file status before resending.
 
+- Add opt-in restart recovery for interrupted hub uploads with `hsync server --upload-journal`.
 - A sync trash: a deletion applied by the cycle moves the file into a
   device-local store (`<state dir>/trash`, `--trash-dir`) instead of unlinking
   it, kept for `--trash-retention` days (30 by default) under a
@@ -59,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Group multipart metadata writes, reuse directory walk results and remove the extra delay between file stability checks.
 - The offline-deletion mint records its markers in one batch: one store
   resolution and one installation counter write for the whole wave instead of
   one per marker, so a bulk deletion converges several times faster.

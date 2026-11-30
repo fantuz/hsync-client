@@ -15,6 +15,7 @@ Server-mode configuration for connecting to a central HSYNC Server.
 | `--server-trust` | TLS trust policy: `auto`, `chain` (default), `ask`, `accept-new`, `strict`, `none` | `chain` |
 | `--server-fingerprint` | Pin the server certificate fingerprint (`sha256:<hex>` or bare hex; repeat up to two for a rotation window) | — |
 | `--server-tofu` | Trust the server certificate on first use (TOFU) | `false` |
+| `--upload-journal` | Remember pending content uploads in the local folder's state database and check the hub before resending after a restart | `false` |
 | `--insecure` | Skip SSL certificate verification | `false` |
 | `--http2` | Offer HTTP/2 on HTTPS hub REST connections | `false` |
 | `--http3` | Require HTTP/3 over QUIC for hub REST requests | `false` |
@@ -24,6 +25,15 @@ There is **no** `--api-key` flag. The account token is read from the
 processes) may pass it on a pipe with the hidden `--api-key-fd` flag; that
 option is not part of the interactive CLI. The fd form is POSIX-oriented; on
 Windows set `HSYNC_API_KEY` or load an `--env-file` instead.
+
+Enable the journal on each run that should participate in recovery. A full sync
+records groups of up to 16 planned uploads before sending them. A watcher records
+a single upload immediately. After an interruption, the normal sync plan still
+decides which files can be sent. For an uncertain upload the client rechecks
+the source SHA-256 and asks the same hub and bucket for the current offset.
+A complete file needs no second body. When the hub cannot confirm its status,
+the entry stays pending. The journal tracks content. Permissions and timestamps
+converge through the ordinary metadata sync.
 
 ## HTTP/2 for hub transfers
 
