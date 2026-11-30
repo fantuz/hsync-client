@@ -56,15 +56,7 @@ def tls_hub(tmp_path, monkeypatch, unused_tcp_port):
     both_active = asyncio.Event()
 
     async def app(scope, receive, send):
-        if scope["type"] == "lifespan":
-            while True:
-                event = await receive()
-                if event["type"] == "lifespan.shutdown":
-                    await send({"type": "lifespan.shutdown.complete"})
-                    return
-                await send({"type": "lifespan.startup.complete"})
         path = scope["path"]
-        requests_seen.append((path, scope["client"]))
         if path == "/parallel":
             if sum(p == path for p, _ in requests_seen) == 2:
                 both_active.set()
@@ -87,13 +79,24 @@ def tls_hub(tmp_path, monkeypatch, unused_tcp_port):
         await send({"type": "http.response.body", "body": body})
 
     @asynccontextmanager
-    async def start(*protocols):
+    async def start(*protocols, handler=app):
+        async def dispatch(scope, receive, send):
+            if scope["type"] == "lifespan":
+                while True:
+                    event = await receive()
+                    if event["type"] == "lifespan.shutdown":
+                        await send({"type": "lifespan.shutdown.complete"})
+                        return
+                    await send({"type": "lifespan.startup.complete"})
+            requests_seen.append((scope["path"], scope["client"]))
+            await handler(scope, receive, send)
+
         cfg = Config()
         cfg.bind = [f"127.0.0.1:{port}"]
         cfg.certfile, cfg.keyfile = identity.cert_file, identity.key_file
         cfg.alpn_protocols = list(protocols)
         stop = asyncio.Event()
-        task = asyncio.create_task(serve(app, cfg, shutdown_trigger=stop.wait))
+        task = asyncio.create_task(serve(dispatch, cfg, shutdown_trigger=stop.wait))
         try:
             async with asyncio.timeout(5):
                 while True:
@@ -149,6 +152,43 @@ async def test_resume_and_download(tls_hub, protocol, expected):
                 )
 
         await asyncio.to_thread(transfer)
+
+
+async def test_short_h2_body_resumes_on_a_fresh_connection(tls_hub):
+    loop = asyncio.get_running_loop()
+    finish = asyncio.Event()
+
+    async def serve_range(scope, receive, send):
+        range_header = dict(scope["headers"]).get(b"range")
+        if range_header:
+            assert range_header == b"bytes=3-"
+            headers = [(b"content-length", b"3"), (b"content-range", b"bytes 3-5/6")]
+            await send({"type": "http.response.start", "status": 206, "headers": headers})
+            await send({"type": "http.response.body", "body": b"def"})
+            return
+        headers = [(b"content-length", b"6")]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": b"abc", "more_body": True})
+        await asyncio.wait_for(finish.wait(), timeout=8)
+        await send({"type": "http.response.body", "body": b""})
+
+    async with tls_hub("h2", handler=serve_range) as (url, _, seen):
+
+        def download():
+            session = get_http_session()
+            verify = get_ssl_verify()
+            with session.get(url, stream=True, verify=verify, timeout=10) as response:
+                chunks = response.iter_content(3)
+                assert next(chunks) == b"abc"
+                loop.call_soon_threadsafe(finish.set)
+                with pytest.raises(requests.RequestException, match="InvalidBodyLengthError"):
+                    next(chunks)
+            headers = {"Range": "bytes=3-"}
+            with session.get(url, headers=headers, verify=verify, timeout=10) as rest:
+                assert (rest.status_code, rest.raw.version, rest.content) == (206, 20, b"def")
+
+        await asyncio.to_thread(download)
+        assert len(seen) == 2 and seen[0][1] != seen[1][1]
 
 
 async def test_two_workers_multiplex_on_one_connection(tls_hub):
@@ -283,3 +323,13 @@ def test_refused_stream_cannot_send_the_tail_of_an_upload(monkeypatch):
     adapter = hub_http2.HubAdapter(url, None, HTTPAdapter())
     with pytest.raises(requests.exceptions.ConnectionError, match="Cannot replay"):
         adapter.send(request)
+
+
+@pytest.mark.parametrize("factory", [bytearray, memoryview])
+def test_buffer_upload_uses_bounded_byte_chunks(factory):
+    from hsync_client.hub_http2 import _content
+
+    payload = bytes(range(251)) * 600
+    chunks = list(_content(factory(payload)))
+    assert max(map(len, chunks)) <= 64 * 1024
+    assert b"".join(chunks) == payload

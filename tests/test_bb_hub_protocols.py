@@ -52,14 +52,20 @@ class _BatchGate(BaseHTTPRequestHandler):
     def _truncate_download(self):
         """Drop the origin connection after a prefix reaches the real client."""
         hub = self.server.hub
-        headers = {"Authorization": self.headers["Authorization"], "Accept-Encoding": "identity"}
+        # The hub selects identity for Range requests. Fetch just the genuine
+        # prefix even when this hub normally compresses .bin downloads.
+        headers = {
+            "Authorization": self.headers["Authorization"],
+            "Range": f"bytes=0-{PREFIX_SIZE - 1}",
+        }
         with requests.get(
             hub.base_url + self.path, headers=headers, verify=hub.cert_file, timeout=10, stream=True
         ) as response:
-            response.raise_for_status()
-            self.send_response(response.status_code)
-            for name in ("Content-Type", "Content-Length"):
-                self.send_header(name, response.headers[name])
+            assert response.status_code == 206, response.status_code
+            self.send_response(200)
+            self.send_header("Content-Type", response.headers["Content-Type"])
+            # This route emulates an interrupted full GET of payload-00.bin.
+            self.send_header("Content-Length", str(FILE_SIZE))
             self.end_headers()
             self.wfile.write(response.raw.read(PREFIX_SIZE))
             self.wfile.flush()

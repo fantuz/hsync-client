@@ -61,6 +61,18 @@ class _Hub(QuicConnectionProtocol):
         if path == b"/retry" and sum(h[b":path"] == path for _, _, h in self.received) == 1:
             self._quic.reset_stream(stream_id, ErrorCode.H3_REQUEST_REJECTED)
             return
+        if path in (b"/metadata", b"/unchanged", b"/short", b"/long"):
+            status = b"304" if path == b"/unchanged" else b"200"
+            bodyless = headers[b":method"] == b"HEAD" or status == b"304"
+            self.http.send_headers(
+                stream_id,
+                [(b":status", status), (b"content-length", b"64")],
+                end_stream=bodyless,
+            )
+            if not bodyless:
+                size = 65 if path == b"/long" else 32
+                self.http.send_data(stream_id, b"x" * size, end_stream=True)
+            return
         body, status = digest, b"200"
         out = []
         if path == b"/large":
@@ -88,7 +100,8 @@ async def h3_hub(tmp_path, unused_udp_port):
     # The P2P identity contains a bare wildcard SAN for fingerprint pairing.
     # This CA-validation fixture needs a certificate naming its actual hub.
     ident = create_service_identity(
-        tmp_path / "hub.pem", tmp_path / "hub.key",
+        tmp_path / "hub.pem",
+        tmp_path / "hub.key",
         subject_attrs=[x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")],
         san_list=[x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))],
     )
@@ -96,7 +109,9 @@ async def h3_hub(tmp_path, unused_udp_port):
     cfg.load_cert_chain(ident.cert_file, ident.key_file)
     received = []
     server = await serve(
-        "127.0.0.1", unused_udp_port, configuration=cfg,
+        "127.0.0.1",
+        unused_udp_port,
+        configuration=cfg,
         create_protocol=partial(_Hub, received=received),
     )
     url = f"https://127.0.0.1:{unused_udp_port}"
@@ -124,8 +139,10 @@ async def test_multiplexed_streaming_uploads(h3_hub):
         with (
             _session(url) as session,
             session.post(
-                url + "/digest", data=io.BytesIO(data),
-                verify=ident.cert_file, timeout=30,
+                url + "/digest",
+                data=io.BytesIO(data),
+                verify=ident.cert_file,
+                timeout=30,
             ) as reply,
         ):
             assert reply.raw.version == 30
@@ -231,12 +248,44 @@ async def test_reset_does_not_replay_and_read_timeout_isolated(h3_hub):
             with pytest.raises(requests.exceptions.ReadTimeout):
                 session.get(url + "/stall", timeout=(3, 0.2))
             assert session.get(url + "/retry", timeout=5).raw.version == 30
-            assert session.post(url + "/digest", data=io.BytesIO(data), timeout=10).text == hashlib.sha256(data).hexdigest()
+            assert (
+                session.post(url + "/digest", data=io.BytesIO(data), timeout=10).text
+                == hashlib.sha256(data).hexdigest()
+            )
 
     await asyncio.to_thread(transfer)
     assert [headers[b":path"] for _, _, headers in seen] == [
-        b"/reset", b"/stall", b"/retry", b"/retry", b"/digest",
+        b"/reset",
+        b"/stall",
+        b"/retry",
+        b"/retry",
+        b"/digest",
     ]
+    assert len({peer for peer, _, _ in seen}) == 1
+
+
+async def test_bodyless_responses_and_malformed_length_leave_siblings_usable(h3_hub):
+    url, ident, seen = h3_hub
+
+    def transfer():
+        with _session(url) as session:
+            session.verify = ident.cert_file
+            with session.get(url + "/large", stream=True, timeout=15) as sibling:
+                cases = [("HEAD", "/metadata", 200), ("GET", "/unchanged", 304)]
+                for method, path, status in cases:
+                    with session.request(method, url + path, timeout=5) as response:
+                        assert response.status_code == status
+                        assert response.headers["Content-Length"] == "64"
+                        assert response.content == b""
+                for path in ["/short", "/long"]:
+                    with pytest.raises(
+                        requests.exceptions.RequestException, match="Content-Length"
+                    ):
+                        session.get(url + path, timeout=5)
+                assert hashlib.sha256(sibling.content).digest() == hashlib.sha256(_LARGE).digest()
+            assert session.get(url + "/health", timeout=5).ok
+
+    await asyncio.to_thread(transfer)
     assert len({peer for peer, _, _ in seen}) == 1
 
 
@@ -254,8 +303,11 @@ async def test_tcp_only_hub_does_not_receive_credentials():
         try:
             with _session(url) as session, pytest.raises(requests.exceptions.ConnectionError):
                 await asyncio.to_thread(
-                    session.get, url + "/health", headers={"Authorization": "Bearer test"},
-                    verify=False, timeout=(0.3, 1),
+                    session.get,
+                    url + "/health",
+                    headers={"Authorization": "Bearer test"},
+                    verify=False,
+                    timeout=(0.3, 1),
                 )
             assert tcp_connections == []
         finally:

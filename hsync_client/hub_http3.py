@@ -52,9 +52,20 @@ def _configuration(host: str, pin: str | None, verify: bool | str) -> QuicConfig
     return cfg
 
 
+class _ResponseConnection(H3Connection):
+    def _check_content_length(self, stream) -> None:
+        # aioquic 1.8 checks every response as a GET and closes the entire
+        # connection on a mismatch. _Exchange validates this at each DATA/FIN
+        # with the request method and status (RFC 9110 sections 8.6 and 9.3.2).
+        pass
+
+
 class _Exchange:
-    def __init__(self, stream_id: int):
+    def __init__(self, stream_id: int, head_request: bool):
         self.stream_id = stream_id
+        self.head_request = head_request
+        self.expected_length: int | None = None
+        self.received_length = 0
         self.changed = asyncio.Event()
         self.body = bytearray()
         self.status = 0
@@ -70,13 +81,27 @@ class _Exchange:
 
     def receive(self, event: DataReceived | HeadersReceived) -> None:
         if isinstance(event, DataReceived):
-            self.body.extend(event.data)
+            self.received_length += len(event.data)
+            if self.expected_length is None or self.received_length <= self.expected_length:
+                self.body.extend(event.data)
         elif not self.status:
             status = int(dict(event.headers)[b":status"])
             if status >= 200:
                 self.status = status
                 self.headers = [(k, v) for k, v in event.headers if not k.startswith(b":")]
+                if self.head_request or status in (204, 304):
+                    self.expected_length = 0
+                elif (length := dict(self.headers).get(b"content-length")) is not None:
+                    # aioquic has already validated the field as a nonnegative integer.
+                    self.expected_length = int(length)
         self.eof = event.stream_ended
+        if self.expected_length is not None and (
+            self.received_length > self.expected_length
+            or (self.eof and self.received_length != self.expected_length)
+        ):
+            self.error = exceptions.ConnectionError(
+                "HTTP/3 response body does not match Content-Length"
+            )
         self.changed.set()
 
     async def wait(self, timeout: float | None) -> None:
@@ -87,8 +112,6 @@ class _Exchange:
             await asyncio.wait_for(self.changed.wait(), timeout)
         except TimeoutError as exc:
             raise exceptions.ReadTimeout("HTTP/3 hub response timed out") from exc
-        if self.error:
-            raise self.error
 
 
 class _Protocol(QuicConnectionProtocol):
@@ -126,7 +149,7 @@ class _Protocol(QuicConnectionProtocol):
         ):
             self.error = exceptions.SSLError("Hub certificate fingerprint mismatch")
         else:
-            self.http = H3Connection(self._quic)
+            self.http = _ResponseConnection(self._quic)
         self.ready.set()
 
     def quic_event_received(self, event: events.QuicEvent) -> None:
@@ -147,7 +170,9 @@ class _Protocol(QuicConnectionProtocol):
         elif isinstance(event, (events.StreamReset, events.StopSendingReceived)):
             if exchange := self.streams.get(event.stream_id):
                 if isinstance(event, events.StreamReset):
-                    exchange.fail(exceptions.ConnectionError(f"HTTP/3 stream reset (0x{event.error_code:x})"))
+                    exchange.fail(
+                        exceptions.ConnectionError(f"HTTP/3 stream reset (0x{event.error_code:x})")
+                    )
                 else:
                     # The peer may decline the rest of a POST and still return a
                     # normal HTTP error response on the opposite half-stream.
@@ -159,12 +184,18 @@ class _Protocol(QuicConnectionProtocol):
                     self.draining = True
                     for stream_id, exchange in self.streams.items():
                         if stream_id >= received.stream_id:
-                            exchange.fail(exceptions.ConnectionError("HTTP/3 hub refused the stream"))
+                            exchange.fail(
+                                exceptions.ConnectionError("HTTP/3 hub refused the stream")
+                            )
                     if not self.streams:
                         self.close()
                 elif isinstance(received, (DataReceived, HeadersReceived)):
-                    if exchange := self.streams.get(received.stream_id):
+                    exchange = self.streams.get(received.stream_id)
+                    if exchange is not None and not exchange.error:
                         exchange.receive(received)
+                        if exchange.error:
+                            self._quic.stop_stream(received.stream_id, ErrorCode.H3_MESSAGE_ERROR)
+                            self.acked.set()
 
     def datagram_received(self, data, addr) -> None:
         super().datagram_received(data, addr)
@@ -174,7 +205,7 @@ class _Protocol(QuicConnectionProtocol):
     def start(self, headers, has_body: bool) -> _Exchange:
         assert self.http is not None
         stream_id = self._quic.get_next_available_stream_id()
-        exchange = _Exchange(stream_id)
+        exchange = _Exchange(stream_id, head_request=dict(headers)[b":method"] == b"HEAD")
         self.streams[stream_id] = exchange
         try:
             self.http.send_headers(stream_id, headers, end_stream=not has_body)
@@ -213,7 +244,9 @@ class _Protocol(QuicConnectionProtocol):
             previous = buffered
             self.acked.clear()
             try:
-                await asyncio.wait_for(self.acked.wait(), None if deadline is None else deadline - clock.time())
+                await asyncio.wait_for(
+                    self.acked.wait(), None if deadline is None else deadline - clock.time()
+                )
             except TimeoutError as exc:
                 raise exceptions.Timeout("HTTP/3 hub upload stalled") from exc
         try:
@@ -227,11 +260,11 @@ class _Protocol(QuicConnectionProtocol):
     async def read(self, exchange: _Exchange, timeout: float | None) -> bytes:
         while not exchange.body and not exchange.eof:
             await exchange.wait(timeout)
-        if exchange.error:
+        if not exchange.body and exchange.error:
             raise exchange.error
         was_paused = len(exchange.body) >= _HIGH_WATER
         chunk = bytes(exchange.body[:_BLOCK])
-        del exchange.body[:len(chunk)]
+        del exchange.body[: len(chunk)]
         if was_paused and len(exchange.body) < _HIGH_WATER:
             self.transmit()
         return chunk
@@ -267,7 +300,9 @@ class _Pool:
         finally:
             self.connections.pop(protocol, None)
 
-    async def start(self, headers, has_body: bool, timeout: float | None) -> tuple[_Protocol, _Exchange]:
+    async def start(
+        self, headers, has_body: bool, timeout: float | None
+    ) -> tuple[_Protocol, _Exchange]:
         try:
             async with asyncio.timeout(timeout), self.dial:
                 if self.closed:
@@ -277,8 +312,11 @@ class _Pool:
                     # Enter before sending any datagram so we own the socket
                     # even on timeout. No session tickets or 0-RTT request data.
                     context = connect(
-                        self.host, self.port, configuration=self.cfg,
-                        create_protocol=partial(_Protocol, pin=self.pin), wait_connected=False,
+                        self.host,
+                        self.port,
+                        configuration=self.cfg,
+                        create_protocol=partial(_Protocol, pin=self.pin),
+                        wait_connected=False,
                     )
                     p = await context.__aenter__()
                     self.connections[p] = asyncio.create_task(self._reap(p, context))
@@ -332,7 +370,9 @@ def close_h3_pools() -> None:
 
 
 class _Download:
-    def __init__(self, pool: _Pool, protocol: _Protocol, exchange: _Exchange, timeout: float | None):
+    def __init__(
+        self, pool: _Pool, protocol: _Protocol, exchange: _Exchange, timeout: float | None
+    ):
         self.pool, self.protocol, self.exchange, self.timeout = pool, protocol, exchange, timeout
         self.closed = False
 
@@ -385,7 +425,7 @@ def _pieces(body) -> Iterator[bytes]:
     for chunk in (body,) if isinstance(body, bytes) else body:
         view = memoryview(chunk.encode() if isinstance(chunk, str) else chunk)
         for offset in range(0, len(view), _BLOCK):
-            yield bytes(view[offset:offset + _BLOCK])
+            yield bytes(view[offset : offset + _BLOCK])
 
 
 def _request(pool: _Pool, request, connect_timeout, read_timeout) -> httpcore.Response:
@@ -403,7 +443,9 @@ def _request(pool: _Pool, request, connect_timeout, read_timeout) -> httpcore.Re
                 pool.owner.run(protocol.write(exchange, b"", read_timeout))
         pool.owner.run(_await_headers(exchange, read_timeout))
         return httpcore.Response(
-            exchange.status, headers=exchange.headers, content=download,
+            exchange.status,
+            headers=exchange.headers,
+            content=download,
             extensions={"http_version": b"HTTP/3"},
         )
     except BaseException:
@@ -421,21 +463,36 @@ class HubHttp3Adapter(adapters.BaseAdapter):
 
     def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
         origin, url = urlsplit(self.hub), urlsplit(request.url)
-        if url.scheme != "https" or (url.hostname, url.port or 443) != (origin.hostname, origin.port or 443):
-            raise exceptions.InvalidURL("HTTP/3 adapter requires its configured HTTPS hub origin", request=request)
+        if url.scheme != "https" or (url.hostname, url.port or 443) != (
+            origin.hostname,
+            origin.port or 443,
+        ):
+            raise exceptions.InvalidURL(
+                "HTTP/3 adapter requires its configured HTTPS hub origin", request=request
+            )
         if select_proxy(request.url, proxies or {}):
-            raise exceptions.ProxyError("HTTP/3 hub transport does not support forward proxies", request=request)
+            raise exceptions.ProxyError(
+                "HTTP/3 hub transport does not support forward proxies", request=request
+            )
         if cert:
-            raise exceptions.SSLError("HTTP/3 hub transport does not support client certificates", request=request)
+            raise exceptions.SSLError(
+                "HTTP/3 hub transport does not support client certificates", request=request
+            )
         if isinstance(timeout, Timeout):
             limits = timeout.clone()
             limits.start_connect()
             connect_timeout = Timeout.resolve_default_timeout(limits.connect_timeout)
             read_timeout = Timeout.resolve_default_timeout(limits.read_timeout)
         else:
-            connect_timeout, read_timeout = timeout if isinstance(timeout, tuple) else (timeout, timeout)
+            connect_timeout, read_timeout = (
+                timeout if isinstance(timeout, tuple) else (timeout, timeout)
+            )
         pool = _pool(self.hub, self.pin, verify)
-        retries = _HTTP_RETRY_TOTAL if request.method in _HTTP_RETRY_METHODS and request.body is None else 0
+        retries = (
+            _HTTP_RETRY_TOTAL
+            if request.method in _HTTP_RETRY_METHODS and request.body is None
+            else 0
+        )
         for attempt in range(retries + 1):
             try:
                 raw = _request(pool, request, connect_timeout, read_timeout)

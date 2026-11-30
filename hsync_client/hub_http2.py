@@ -16,6 +16,7 @@ from typing import cast
 from urllib.parse import urlsplit
 
 import httpcore
+from h2.exceptions import ProtocolError as H2ProtocolError
 from requests import adapters, exceptions
 from requests.utils import DEFAULT_CA_BUNDLE_PATH, select_proxy
 from urllib3 import HTTPHeaderDict
@@ -30,6 +31,7 @@ from hsync_client.utils.http import _HTTP_RETRY_METHODS, _HTTP_RETRY_TOTAL
 # state, stream IDs and flow-control credit across all concurrent requests.
 _pools: dict[tuple[str, str | None, bool | str], "_HubPool"] = {}
 _lock = threading.Lock()
+_BODY_BLOCK = 64 * 1024
 
 
 class _PinnedObject(ssl.SSLObject):
@@ -86,8 +88,16 @@ class _DownloadStream:
 
     def __iter__(self) -> Iterator[bytes]:
         chunks = self.raw.aiter_stream()
-        while (chunk := self.owner.run(anext(chunks, None))) is not None:
-            yield chunk
+        try:
+            while (chunk := self.owner.run(anext(chunks, None))) is not None:
+                yield chunk
+        except H2ProtocolError as exc:
+            # httpcore exposes hyper-h2's parser error directly during a body read.
+            self.owner.run(self.raw.extensions["hub_connection"].discard())
+            raise httpcore.RemoteProtocolError(str(exc)) from exc
+        except httpcore.ConnectionNotAvailable as exc:
+            # GOAWAY can also arrive after the response headers.
+            raise httpcore.RemoteProtocolError("HTTP/2 connection is draining") from exc
 
     def close(self) -> None:
         if self.closed:
@@ -97,15 +107,37 @@ class _DownloadStream:
             self.owner.run(self.raw.aclose())
 
 
-class _HubPool:
+class _HubConnection(httpcore.AsyncHTTPConnection):
+    async def handle_async_request(self, request: httpcore.Request) -> httpcore.Response:
+        try:
+            response = await super().handle_async_request(request)
+        except (H2ProtocolError, httpcore.LocalProtocolError) as exc:
+            # While waiting for headers httpcore wraps the same parser failure.
+            if any(isinstance(cause, H2ProtocolError) for cause in (exc, *exc.args)):
+                await self.discard()
+                raise httpcore.RemoteProtocolError(str(exc)) from exc
+            raise
+        response.extensions["hub_connection"] = self
+        return response
+
+    async def discard(self) -> None:
+        if not self.is_closed():
+            await self.aclose()
+
+
+class _HubPool(httpcore.AsyncConnectionPool):
     def __init__(self, context: ssl.SSLContext):
-        self.pool = httpcore.AsyncConnectionPool(ssl_context=context, http2=True)
+        super().__init__()
+        self.context = context
         self.owner = HubLoop()
+
+    def create_connection(self, origin: httpcore.Origin) -> _HubConnection:
+        return _HubConnection(origin, ssl_context=self.context, http2=True)
 
     def handle_request(self, request: httpcore.Request) -> httpcore.Response:
         if not isinstance(request.stream, AsyncIterable):
             request.stream = _UploadStream(request.stream)
-        raw = self.owner.run(self.pool.handle_async_request(request))
+        raw = self.owner.run(self.handle_async_request(request))
         return httpcore.Response(
             raw.status,
             headers=raw.headers,
@@ -115,7 +147,7 @@ class _HubPool:
 
     def close(self) -> None:
         try:
-            self.owner.run(self.pool.aclose())
+            self.owner.run(self.aclose())
         finally:
             self.owner.close()
 
@@ -195,8 +227,16 @@ def _content(body) -> bytes | Iterable[bytes] | None:
         return body.encode()
     if isinstance(body, bytes) or body is None:
         return body
+    if isinstance(body, (bytearray, memoryview)):
+        view = memoryview(body)
+        if view.c_contiguous:
+            view = view.cast("B")
+        block = max(1, _BODY_BLOCK // view.itemsize)
+        return _SinglePassBody(
+            view[offset : offset + block].tobytes() for offset in range(0, len(view), block)
+        )
     if hasattr(body, "read"):
-        return _SinglePassBody(iter(lambda: body.read(64 * 1024), b""))
+        return _SinglePassBody(iter(lambda: body.read(_BODY_BLOCK), b""))
     return _SinglePassBody(body)
 
 
