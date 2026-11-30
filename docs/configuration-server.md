@@ -17,6 +17,8 @@ Server-mode configuration for connecting to a central HSYNC Server.
 | `--server-tofu` | Trust the server certificate on first use (TOFU) | `false` |
 | `--upload-journal` | Remember pending content uploads in the local folder's state database and check the hub before resending after a restart | `false` |
 | `--insecure` | Skip SSL certificate verification | `false` |
+| `--http2` | Offer HTTP/2 on HTTPS hub REST connections | `false` |
+| `--http3` | Require HTTP/3 over QUIC for hub REST requests | `false` |
 
 There is **no** `--api-key` flag. The account token is read from the
 `HSYNC_API_KEY` environment variable. The desktop GUI (and other parent
@@ -32,6 +34,40 @@ the source SHA-256 and asks the same hub and bucket for the current offset.
 A complete file needs no second body. When the hub cannot confirm its status,
 the entry stays pending. The journal tracks content. Permissions and timestamps
 converge through the ordinary metadata sync.
+
+## HTTP/2 for hub transfers
+
+Use `hsync server --http2 --server-url https://hub.example.org -b photos` to
+offer HTTP/2 for REST requests to the hub. Concurrent transfer workers share
+a TLS connection when the hub or its reverse proxy negotiates H2. An HTTPS
+endpoint that selects HTTP/1.1 still works. The default is HTTP/1.1.
+For an HTTP/2-only reverse proxy, include its listening port in the URL
+(for example, `https://hub.example.org:443`) to skip automatic port detection.
+
+The option supports the usual CA, custom CA and pinned server certificates.
+Connections using a forward proxy, a client certificate, or `--insecure` use
+the existing HTTP/1.1 transport. The WebSocket event channel and P2P transfers
+use their existing transports.
+
+## HTTP/3 for hub transfers
+
+Run `hsync server --http3 --server-url https://hub.example.org:443 -b photos`
+against an HTTP/3 listener. Set the UDP listening port explicitly for
+nonstandard ports. The client opens QUIC directly and requires the server
+to negotiate HTTP/3. A blocked UDP port or failed handshake reports a
+connection error. HTTP/1.1 remains the default when both flags are omitted.
+
+HTTP/3 supports the normal CA store, `--ca-cert`, certificate pinning and
+explicit `--insecure`. The adapter checks a configured pin on the QUIC
+connection before sending the authorization header. Use a direct connection
+for HTTP/3. Forward proxies and client certificates are rejected. Continuous
+sync also needs TCP for WebSocket events on the same public endpoint.
+See the [Caddy deployment guide](caddy-hub.md).
+
+If a hub upload loses its reply, the client checks the stored content or
+partial offset before resending during the same retry sequence. Downloads
+verify the complete SHA-256 before replacing the destination. See the
+[recovery tests and protocol measurements](internal/hub-transport-evaluation.md).
 
 ## Server certificate trust
 

@@ -19,6 +19,7 @@ from hsync_common.protocol.rdv_tokens import (
     validate_group_key,
     validate_group_passphrase,
 )
+from hsync_common.protocol.rest import REST_HEALTH_PATH
 
 from hsync_client.config import (
     get_allow_deletions,
@@ -77,7 +78,7 @@ def _probe_server_health(base_url: str, *, verify_ssl: bool, timeout: float) -> 
 
     try:
         response = http_get(
-            f"{base_url.rstrip('/')}/api/v1/health", timeout=timeout, verify=verify_ssl
+            f"{base_url.rstrip('/')}{REST_HEALTH_PATH}", timeout=timeout, verify=verify_ssl
         )
         return response.status_code < 500
     except RequestException:
@@ -134,9 +135,10 @@ def _resolve_endpoints(options: RunOptions, log) -> tuple[str, str, bool]:
     # (either from args, env, or P2P mode placeholder)
     assert effective_server_url is not None
     if not using_p2p_placeholder:
-        effective_server_url = _resolve_server_port(
-            effective_server_url, verify_ssl=options.safety.verify_ssl, log=log
-        )
+        if not options.endpoints.http3:
+            effective_server_url = _resolve_server_port(
+                effective_server_url, verify_ssl=options.safety.verify_ssl, log=log
+            )
         emit_event(UiEventName.server, url=effective_server_url)
 
     # Convert HTTP URL to WebSocket URL for events endpoint

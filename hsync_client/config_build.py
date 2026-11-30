@@ -344,6 +344,8 @@ def _build_config(
         "LOCAL_BUCKET": local_path,
         "LOGFILE": logfile,
         "NO_VERIFY_SSL": not verify_ssl,
+        "HTTP2_HUB": effective_server_url if options.endpoints.http2 and not p2p_mode else None,
+        "HTTP3_HUB": effective_server_url if options.endpoints.http3 and not p2p_mode else None,
         "CA_CERT": ca_cert,
         "QUIET": quiet,
         "REMOTE_BUCKET": bucket,

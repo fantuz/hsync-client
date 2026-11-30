@@ -544,6 +544,7 @@ def _self_signed_cert(cert_dir):
     filesystem permissions, so no password is passed to the server subprocess.
     """
     import datetime
+    import ipaddress
 
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -560,6 +561,29 @@ def _self_signed_cert(cert_dir):
         .serial_number(x509.random_serial_number())
         .not_valid_before(datetime.datetime.now(datetime.UTC))
         .not_valid_after(datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+            critical=False,
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=True,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=None,
+                decipher_only=None,
+            ),
+            critical=True,
+        )
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key()), critical=False
+        )
         .sign(key, hashes.SHA256())
     )
     cert_path = cert_dir / "cert.pem"
@@ -736,8 +760,8 @@ class _RestartableServer:
         self._port = port
         self._buckets_dir = buckets_dir
         self._state_dir = state_dir
-        self._cert_file = cert_file
-        self._key_file = key_file
+        self.cert_file = cert_file
+        self.key_file = key_file
         self._proc = _start_server_proc(port, buckets_dir, state_dir, cert_file, key_file)
         _wait_for_server_ready_https(base_url, self._proc)
 
@@ -745,7 +769,7 @@ class _RestartableServer:
         """Stop the current server and start a fresh one on the same state."""
         _stop_proc(self._proc)
         self._proc = _start_server_proc(
-            self._port, self._buckets_dir, self._state_dir, self._cert_file, self._key_file
+            self._port, self._buckets_dir, self._state_dir, self.cert_file, self.key_file
         )
         _wait_for_server_ready_https(self.base_url, self._proc)
 
@@ -814,6 +838,8 @@ def _start_server_proc(port: int, buckets_dir: str, state_dir: str, cert_file: s
             sys.executable,
             "-m",
             "hsync_server",
+            "--host",
+            "127.0.0.1",
             "--port",
             str(port),
             "--ssl",

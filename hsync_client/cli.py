@@ -814,6 +814,12 @@ def server_trust_fingerprint(hostname: HostArg) -> None:
 @app.command()
 def server(
     bucket: BucketOpt,
+    http2: Annotated[
+        bool, typer.Option("--http2", help="Negotiate HTTP/2 for HTTPS hub transfers.")
+    ] = False,
+    http3: Annotated[
+        bool, typer.Option("--http3", help="Require HTTP/3 over QUIC for hub REST transfers.")
+    ] = False,
     server_url: ServerUrlOpt = None,
     upload_journal: UploadJournalOpt = False,
     insecure: InsecureOpt = False,
@@ -884,6 +890,8 @@ def server(
     """
     # Bare-endpoint or full URL: normalize to the https:// URL the sync core
     # consumes. None → the documented HSYNC_SERVER_URL env fallback.
+    if http2 and http3:
+        raise typer.BadParameter("--http2 and --http3 are mutually exclusive")
     resolved_url = _build_server_url(server_url)
 
     # The server URL is mandatory in server mode: when it is omitted, the full

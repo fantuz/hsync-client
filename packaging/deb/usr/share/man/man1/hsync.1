@@ -340,6 +340,16 @@ client uses static defaults for all auto-tunable parameters instead of
 deriving them from the runtime environment. Equivalent to setting
 .BR HSYNC_AUTOTUNE=false .
 .TP
+.B \-\-http2
+Server mode only. Offer HTTP/2 to the HTTPS hub for concurrent REST requests.
+The default is HTTP/1.1. If the hub selects HTTP/1.1 the transfer continues.
+.TP
+.B \-\-http3
+Server mode only. Require HTTP/3 over QUIC for HTTPS hub REST requests.
+Specify the UDP listener port in the server URL for nonstandard ports.
+Supports CA validation, certificate pinning and explicitly disabled verification.
+Continuous sync also uses TCP for WebSocket events. Select one transport flag per run.
+.TP
 .BR \-\-http\-timeout =\fISEC\fP
 HTTP request timeout in seconds. When auto-tuning is enabled (default), the
 timeout is derived from measured network latency if not set explicitly.

@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `hsync server --http2` and `--http3` for concurrent hub transfers.
+  HTTP/2 negotiates over TLS and HTTP/3 connects directly over QUIC. HTTP/1.1
+  stays the default. After an interrupted upload the client checks the hub's
+  file status before resending.
+
 - Add opt-in restart recovery for interrupted hub uploads with `hsync server --upload-journal`.
 
 ### Changed

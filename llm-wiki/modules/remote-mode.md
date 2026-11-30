@@ -23,7 +23,15 @@ fail (disconnect). Server side: [websocket.md](https://github.com/albertsdk/hsyn
 
 ## REST transport (`utils/http.py`)
 
-All REST calls go through a single pinned/configured `requests.Session`:
+Transfer workers reuse their own configured `requests.Session`. In server mode
+`--http2` mounts `hsync_client/hub_http2.py::HubAdapter` on the HTTPS hub
+origin. The adapter shares a connection pool across workers with the same TLS
+policy. `--http3` mounts `hsync_client/hub_http3.py::HubHttp3Adapter` for
+direct HTTP/3 over QUIC. Both adapters check a configured leaf pin on the
+connection carrying the request before writing headers. WSS uses TCP.
+See [server configuration](../../docs/configuration-server.md#http2-for-hub-transfers).
+
+Session helpers:
 
 | Symbol | Location | Role |
 | ------ | -------- | ---- |
@@ -61,6 +69,9 @@ the WSS event stream pins the live connection via
 `pairing_needed`/`fingerprint_changed` (`scope="server"`).
 
 ## Reconnect & resilience
+
+- Hub retries use the per-file status endpoint after an uncertain write, even for small uploads. `hsync_client/transfer.py::_dispatch_upload`, `hsync_client/transfer.py::_get_upload_status`. A consumed streaming request body cannot be iterated again by the connection pool.
+- See [protocol measurements](../../docs/internal/hub-transport-evaluation.md) for the original listener comparison and the [Caddy deployment guide](../../docs/caddy-hub.md) for the supported HTTP/3 endpoint.
 
 - `hsync_client/upload_journal.py::UploadJournal` stores pending content for one folder, hub and bucket.
   `hsync_client/sync.py::_execute_parallel_transfers` registers planned groups before dispatch.
