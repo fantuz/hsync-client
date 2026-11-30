@@ -2205,7 +2205,12 @@ def upload_file(
             # File never stopped being written within the wait window: defer the
             # upload instead of transferring a half-written file.
             _reschedule_upload(
-                file, _reschedules_left, permissions_only, inventory_observer, journal_intent, journal
+                file,
+                _reschedules_left,
+                permissions_only,
+                inventory_observer,
+                journal_intent,
+                journal,
             )
             return True
 

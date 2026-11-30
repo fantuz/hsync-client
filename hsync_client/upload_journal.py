@@ -139,11 +139,14 @@ class UploadJournal:
 
     def owns(self, row: UploadIntent) -> bool:
         with _write(self.db) as conn:
-            return conn.execute(
-                "SELECT 1 FROM pending_hub_upload WHERE "
-                "(folder_id,hub,bucket,path,generation)=(?,?,?,?,?)",
-                (*self.scope, row.path, row.generation),
-            ).fetchone() is not None
+            return (
+                conn.execute(
+                    "SELECT 1 FROM pending_hub_upload WHERE "
+                    "(folder_id,hub,bucket,path,generation)=(?,?,?,?,?)",
+                    (*self.scope, row.path, row.generation),
+                ).fetchone()
+                is not None
+            )
 
     def finish(self, entries: Iterable[UploadIntent]) -> None:
         for group in batched(entries, GROUP_SIZE):  # noqa: B911 - Python 3.12

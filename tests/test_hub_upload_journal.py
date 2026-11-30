@@ -203,7 +203,9 @@ async def test_replacement_worker_dies_before_recording_its_new_edit(source, mon
     content_file(source, b"bbbb")
     reopen_state()
     monkeypatch.setattr(sync, "get_files_remote", lambda: [manifest(source, b"aaaa")])
-    monkeypatch.setattr(transfer, "get", Mock(return_value=reply(200, {"status": "new", "offset": 0})))
+    monkeypatch.setattr(
+        transfer, "get", Mock(return_value=reply(200, {"status": "new", "offset": 0}))
+    )
     posted = Mock(return_value=reply(201, {}))
     monkeypatch.setattr(transfer, "post", posted)
     result = await sync.sync()
@@ -391,7 +393,9 @@ def test_reopen_early_journal_keeps_unknown_base_and_preserves_local_conflict(so
     # conflict-copy rule when the hub's digest wins the deterministic tie.
     remote = manifest(source, b"cccc")
     remote["version"] = {"vclock": {"y" * 21: 1}}
-    actions = sync.get_sync_actions([remote], [], persist_state=False, pending_upload=journal.for_path)
+    actions = sync.get_sync_actions(
+        [remote], [], persist_state=False, pending_upload=journal.for_path
+    )
     assert len(actions) == 1 and actions[0].name == SyncActionName.download and actions[0].conflict
     before = set(source.parent.iterdir())
     assert sync._preserve_conflicts(actions, Mock()) == 1

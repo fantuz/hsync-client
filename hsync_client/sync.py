@@ -1844,7 +1844,9 @@ async def _execute_parallel_transfers(
                     )
                 )
                 try:
-                    await asyncio.to_thread(active.finish, (row for row in intents if row.confirmed))
+                    await asyncio.to_thread(
+                        active.finish, (row for row in intents if row.confirmed)
+                    )
                 except (OSError, sqlite3.Error) as exc:
                     _count_transfer_failure(counters)
                     log.error(f"Could not retire confirmed uploads from the journal: {exc}")
