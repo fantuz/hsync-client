@@ -6,6 +6,19 @@ uses its existing launcher. These measurements predate the native HTTP/3
 client and used curl for QUIC. The [Caddy deployment guide](../caddy-hub.md)
 describes the endpoint used by the native client integration tests.
 
+## Native client against Caddy
+
+On Ubuntu, the installed client ran against a real HSYNC hub behind Caddy
+2.11.9. For each protocol, 16 workers uploaded and downloaded 16 distinct
+files of at least 4 MiB. Caddy recorded one client connection per batch and
+reported HTTP/2 or HTTP/3 on every transfer. All SHA-256 hashes matched.
+
+The hub also restarted with half an upload on disk. The client sent the
+remaining bytes. A download interrupted after its headers and prefix resumed
+with a single 206 response. When the hub committed an upload and Caddy
+replaced the 201 with a 503, the client confirmed the file with one status
+request. The access log recorded one upload POST. [Verified CI run](https://github.com/fantuz/hsync-client/actions/runs/46358777733/job/141649018105)
+
 ## What survives a disconnect
 
 One hub process was terminated with four file operations in flight on the
