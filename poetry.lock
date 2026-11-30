@@ -295,7 +295,7 @@ version = "4.16.0"
 description = "High-level concurrency and networking framework on top of asyncio or Trio"
 optional = false
 python-versions = ">=3.10"
-groups = ["blackbox"]
+groups = ["main", "blackbox"]
 files = [
     {file = "anyio-4.16.0-py3-none-any.whl", hash = "sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026"},
     {file = "anyio-4.16.0.tar.gz", hash = "sha256:59bb03251907983d1603d27c3087ddb1e93299ea2163adcdba37899a4fb12ffb"},
@@ -1245,6 +1245,7 @@ files = [
 ]
 
 [package.dependencies]
+anyio = {version = ">=4.0,<5.0", optional = true, markers = "extra == \"asyncio\""}
 certifi = "*"
 h11 = ">=0.16"
 h2 = {version = ">=3,<5", optional = true, markers = "extra == \"http2\""}
@@ -3672,4 +3673,4 @@ cffi = ["cffi (>=1.17,<2.0) ; platform_python_implementation != \"PyPy\" and pyt
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.15"
-content-hash = "ec0d5177721d3bf63412d983e37d2063648510447d59945533b3a2a0d148eda3"
+content-hash = "71b6e6f24505f9e2588f97083a863f66dceaf086813c478ea02e371f3e0fb617"

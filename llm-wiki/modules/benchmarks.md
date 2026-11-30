@@ -42,9 +42,6 @@ requester (`download_file`, `P2PSourceResolver`, telemetry) and the peer seeder.
 | `bench/bench_utils.py` | the `hsync_client/utils/` package per-request/path helper scenarios |
 | `bench/bench_event_queue.py` | `hsync_client/event_queue.py` outbound-event scenarios |
 | `bench/bench_pinning.py` | `hsync_client/pinning.py` TOFU store scenarios |
-| `bench/hub_journal_pilot.py::IntentJournal` | Benchmark-only, target-scoped pending uploads and conditional completion |
-| `bench/check_hub_journal_restart.py` and `bench/hub_journal_group.py` | Isolated process-restart scenarios and a grouped recovery with two interruptions |
-| `bench/bench_hub_journal_uploads.py::trial` | Timed loopback uploads with optional durable bookkeeping and SHA-256 verification. See the [measurements](../../docs/internal/hub-journal-pilot.md). |
 | `bench/bench_sync_state.py` | `hsync_client/sync_state.py` wrapper scenarios |
 | `bench/bench_tombstones.py` | `hsync_client/tombstones.py` wrapper scenarios |
 | `bench/bench_arbitration.py` | `hsync_client/arbitration.py` upload-gate scenarios |

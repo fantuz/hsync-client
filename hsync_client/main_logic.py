@@ -578,7 +578,7 @@ def _check_server_connectivity(
     from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
     verify: bool | str = verify_ssl
-    if CONFIG.get("HTTP2_HUB"):
+    if CONFIG.get("HTTP2_HUB") or CONFIG.get("HTTP3_HUB"):
         from hsync_client.utils.http import get_http_session, get_ssl_verify
 
         http_get = get_http_session().get

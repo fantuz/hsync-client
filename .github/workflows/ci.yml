@@ -68,7 +68,7 @@ jobs:
 
       - name: Ruff (format check)
         working-directory: hsync-client
-        run: poetry run ruff format --check .
+        run: poetry run ruff format --diff .
 
       - name: Tests
         working-directory: hsync-client
@@ -96,6 +96,7 @@ jobs:
               tests/test_utils_paths.py tests/test_utils_fs_ops.py
               tests/test_cross_platform_sync.py tests/test_capabilities.py
               tests/test_startup_imports.py tests/test_hub_http2.py
+              tests/test_hub_http3.py tests/test_hub_protocol_options.py
     steps:
       - name: Checkout hsync-client
         uses: actions/checkout@v7.0.1
@@ -126,3 +127,58 @@ jobs:
         working-directory: hsync-client
         shell: bash
         run: poetry run pytest -q ${{ matrix.pytest-args }}
+
+  hub-protocols:
+    name: HTTPS hub transfers (HTTP/2 and HTTP/3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout hsync-client
+        uses: actions/checkout@v7.0.1
+        with:
+          path: hsync-client
+
+      - name: Checkout the common library
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: albertsdk/hsync-common
+          ref: b7dda2caf124322a3d65c97505efca17c2eadd12
+          path: hsync-common
+          persist-credentials: false
+
+      - name: Checkout the hub
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: albertsdk/hsync-server
+          ref: 7b9326a2a6656b7997b2535c4d397671efbc6683
+          path: hsync-server
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install Poetry
+        run: pipx install poetry==2.4.1
+
+      - name: Install the client and hub
+        working-directory: hsync-client
+        run: poetry install --no-interaction --with blackbox
+
+      - name: Install Caddy 2.11.9
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz \
+            -o caddy.tar.gz
+          echo '5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb  caddy.tar.gz' | sha256sum --check
+          tar -xzf caddy.tar.gz caddy
+          ./caddy version
+
+      - name: Exercise both wire protocols through Caddy
+        working-directory: hsync-client
+        env:
+          HSYNC_BB_HUB_PROTOCOLS: "1"
+          HSYNC_TEST_CADDY: ${{ runner.temp }}/caddy
+        run: poetry run pytest -q tests/test_bb_hub_protocols.py

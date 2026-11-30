@@ -26,7 +26,9 @@ fail (disconnect). Server side: [websocket.md](https://github.com/albertsdk/hsyn
 Transfer workers reuse their own configured `requests.Session`. In server mode
 `--http2` mounts `hsync_client/hub_http2.py::HubAdapter` on the HTTPS hub
 origin. The adapter shares a connection pool across workers with the same TLS
-policy. A pinned connection checks the leaf before sending the request.
+policy. `--http3` mounts `hsync_client/hub_http3.py::HubHttp3Adapter` for
+direct HTTP/3 over QUIC. Both adapters check a configured leaf pin on the
+connection carrying the request before writing headers. WSS uses TCP.
 See [server configuration](../../docs/configuration-server.md#http2-for-hub-transfers).
 
 Session helpers:
@@ -69,7 +71,7 @@ the WSS event stream pins the live connection via
 ## Reconnect & resilience
 
 - Hub retries use the per-file status endpoint after an uncertain write, even for small uploads. `hsync_client/transfer.py::_dispatch_upload`, `hsync_client/transfer.py::_get_upload_status`. A consumed streaming request body cannot be iterated again by the connection pool.
-- See [hub recovery and protocol measurements](../../docs/internal/hub-transport-evaluation.md) for crash-test scope, HTTP/2 credit and the curl HTTP/3 comparison.
+- See [protocol measurements](../../docs/internal/hub-transport-evaluation.md) for the original listener comparison and the [Caddy deployment guide](../../docs/caddy-hub.md) for the supported HTTP/3 endpoint.
 
 - `remote_connect` (`hsync_client/remote_websocket.py::remote_connect`) is an infinite loop: each
   iteration re-measures RTT and re-seeds bandwidth (`_refresh_network_tuning()`,

@@ -2,8 +2,9 @@
 
 These November 2026 measurements use the HSYNC 1.2.0-rc.1 server application
 (`7b9326a`) with a Hypercorn 0.18.0 TLS listener on Linux. The server package
-continues to use its existing launcher. HTTP/2 is an opt-in client transport.
-HTTP/3 was evaluated with curl against the lab listener.
+uses its existing launcher. These measurements predate the native HTTP/3
+client and used curl for QUIC. The [Caddy deployment guide](../caddy-hub.md)
+describes the endpoint used by the native client integration tests.
 
 ## What survives a disconnect
 
@@ -34,25 +35,6 @@ cannot be confirmed, that attempt fails without sending another file body.
 A full sync can later reconcile the two listings. The four-file experiment
 covered a hub process restart on the same storage. It did not test power loss
 or persistence of an unfinished client's state across process restarts.
-
-### Client restart pilot
-
-For recovery across client restarts, persist a small per-file journal entry in
-the existing client state database **before the first ambiguous write**. Key it
-by hub identity, bucket, path and intended version, and store the expected size
-and SHA-256. On restart, reconcile pending entries with the hub. Treat any
-saved offset as a hint and verify the source version before resuming. Retire
-the entry only after confirmation of the intended version. Keep retry state
-separate for each file.
-
-For large uploads that must resume from a known boundary, the hub can
-acknowledge bounded chunks with an upload ID, offset and verified prefix or
-chunk digest. Publish the final version only after checking its full digest.
-The present multipart handler may have no checkpoint for an interrupted
-initial request. It currently re-reads the existing prefix when appending, so a
-fixed-size chunk protocol would also need to avoid repeatedly hashing that
-prefix. The [client restart pilot](hub-journal-pilot.md) exercises the journal separately
-from the sync engine. The chunk protocol remains a proposal.
 
 ## HTTP/2 upload windows
 
@@ -117,8 +99,9 @@ Resuming from their offsets produced a checksum rejection, and the hub did
 not publish either file. The HTTP/2 control delivered each multipart body
 byte for byte. A separate aioquic digest-only receiver also received the same
 serialized HTTP/3 bodies intact, including the 4 MiB file. This narrows the
-problem to the tested serving path, without identifying the faulty component. H3 uploads need a passing integrity test before consideration
-as a sync transport.
+problem to the tested Hypercorn serving path. Multi-MiB uploads on that
+listener failed integrity checks. The supported deployment exposes the hub
+through Caddy on TCP and UDP.
 
 To repeat the read-only download comparison, see the
 [benchmark command](../../bench/README.md#compare-hub-http-transports).

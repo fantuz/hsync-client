@@ -101,6 +101,7 @@ SERVER_ONLY_OPTIONS = frozenset(
     {
         "api_key_fd",
         "http2",
+        "http3",
         "server_fingerprint",
         "server_url",
         "server_tofu",

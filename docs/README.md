@@ -37,6 +37,7 @@ see [Server Mode](server-mode.md) and [p2p Mode](p2p-mode.md).
 
 - [Configuration](configuration.md) — shared options: sync, compression, delta, logging, auto-tuning.
 - [Configuration — Server Mode](configuration-server.md) — server URL, API key, SSL/TLS, env vars.
+- [Serve HTTP/2 and HTTP/3 with Caddy](caddy-hub.md) - public listener, certificates and protocol checks.
 - [Configuration — p2p Mode](configuration-p2p.md) — rendezvous, master election, `HSYNC_P2P_PASSPHRASE`/`HSYNC_P2P_KEY`, stability.
 - [Sync Modes](sync-modes.md) — server vs p2p topologies and how to combine flags.
 
@@ -76,7 +77,6 @@ cross-network rendezvous on top of it.
 - [Auto-tuning internals](internal/autotune.md) — environment-adaptive defaults.
 - [Developer Guide](internal/developer.md) — for contributors.
 - [Test Suite Guide](internal/testing.md) — test structure, fixtures, cross-project testing.
-- [Client restart and upload journal measurements](internal/hub-journal-pilot.md) — recovery after process termination and the cost of durable writes.
 - [Hub transfer recovery and HTTP/2 / HTTP/3 measurements](internal/hub-transport-evaluation.md) — interrupted transfers, receive windows and concurrent downloads.
 - [Stress Test Plan](internal/stress-test-plan.md) — load/replication stress harness for p2p and server mode (design + resume checklist).
 - [Relay Rendezvous Plan](internal/relay-rendezvous-plan.md) — public third-party rendezvous services as a rendezvous alternative: feasibility study, go/no-go gates and the measurement-harness spec (plan only, not implemented).

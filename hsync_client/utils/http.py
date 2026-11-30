@@ -202,15 +202,20 @@ def get_http_session(
     )
     pin = str(fingerprint) if fingerprint else None
 
-    hub = CONFIG.get("HTTP2_HUB")
+    quic_hub = CONFIG.get("HTTP3_HUB")
+    hub = quic_hub or CONFIG.get("HTTP2_HUB")
     if hub:
         from urllib.parse import urlsplit
 
         from requests.utils import urldefragauth
 
         endpoint = urlsplit(urldefragauth(hub))
+        if quic_hub and (endpoint.scheme != "https" or not endpoint.hostname):
+            from requests.exceptions import InvalidURL
+
+            raise InvalidURL("--http3 requires an HTTPS hub URL")
         hub = f"https://{endpoint.netloc}/" if endpoint.scheme == "https" else None
-    cache_key = (pin, hub)
+    cache_key = (pin, hub, bool(quic_hub))
 
     # Lazy-init the per-thread session store.
     store = getattr(_http_session_cache, "store", None)
@@ -251,7 +256,11 @@ def get_http_session(
         session.mount("http://", HTTPAdapter(max_retries=retries))
         https_adapter = HTTPAdapter(max_retries=retries)
     session.mount("https://", https_adapter)
-    if hub:
+    if hub and quic_hub:
+        from hsync_client.hub_http3 import HubHttp3Adapter
+
+        session.mount(hub, HubHttp3Adapter(hub, pin, https_adapter))
+    elif hub:
         from hsync_client.hub_http2 import HubAdapter
 
         session.mount(hub, HubAdapter(hub, pin, https_adapter))

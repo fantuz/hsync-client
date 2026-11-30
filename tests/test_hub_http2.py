@@ -4,6 +4,7 @@
 
 import asyncio
 import hashlib
+import io
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 
@@ -49,14 +50,20 @@ def tls_hub(tmp_path, monkeypatch, unused_tcp_port):
             if sum(p == path for p, _ in requests_seen) == 2:
                 both_active.set()
             await asyncio.wait_for(both_active.wait(), timeout=5)
+        digest = hashlib.sha256()
         more = True
         while more:
             event = await receive()
             if event["type"] != "http.request":
                 return
-            stored.extend(event["body"])
+            if path == "/digest":
+                digest.update(event["body"])
+            else:
+                stored.extend(event["body"])
             more = event["more_body"]
         body = str(len(stored)).encode() if path == "/offset" else bytes(stored)
+        if path == "/digest":
+            body = digest.hexdigest().encode()
         headers = []
         if path == "/compressed":
             body = compress_data(body)
@@ -148,6 +155,25 @@ async def test_two_workers_multiplex_on_one_connection(tls_hub):
                 *(loop.run_in_executor(workers, request) for _ in range(2))
             )
         assert [r.raw.version for r in results] == [20, 20]
+        assert len({peer for _, peer in requests_seen}) == 1
+
+
+async def test_concurrent_streamed_uploads_preserve_every_digest(tls_hub):
+    async with tls_hub("h2") as (url, _, requests_seen):
+
+        def upload(index):
+            payload = bytes([index]) * (1024 * 1024)
+            with get_http_session().post(
+                url + "/digest", data=io.BytesIO(payload), verify=get_ssl_verify(), timeout=30
+            ) as response:
+                response.raise_for_status()
+                assert response.raw.version == 20
+                assert response.text == hashlib.sha256(payload).hexdigest()
+
+        loop = asyncio.get_running_loop()
+        with ThreadPoolExecutor(max_workers=16) as workers:
+            await asyncio.gather(*(loop.run_in_executor(workers, upload, i) for i in range(32)))
+        assert len(requests_seen) == 32
         assert len({peer for _, peer in requests_seen}) == 1
 
 

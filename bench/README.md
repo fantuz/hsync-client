@@ -182,28 +182,3 @@ Each batch starts a fresh curl process. It counts file downloads per second
 through receipt of the full bodies, checks the negotiated protocol and verifies
 every digest before printing a result. TLS setup and local writes are included.
 To compare HTTPS over TCP alone, pass `--protocols 1.1 2`.
-
-### Measure upload journal recovery and cost
-
-Use a development environment containing the client and matching common and server
-packages, HTTP/2 dependencies and Hypercorn. Run the following commands from
-the client checkout. Choose an existing scratch directory on the filesystem
-whose sync latency you want to measure.
-
-```sh
-python bench/hub_journal_pilot.py /path/to/scratch
-python bench/check_hub_journal_restart.py
-python -m bench.bench_hub_journal_uploads /path/to/scratch --files 96 --size 4096 --workers 16
-```
-
-The first command measures two durable transactions per group. The second
-starts a temporary loopback hub and kills client processes at known points.
-Supply `--baseline-client /path/to/pre-h2-client` to add the historical
-HTTP/1.1 controls. The third runs six orders of three modes, creates a fresh
-local folder and remote bucket per trial, and prints JSON lines with elapsed
-seconds, verified file counts and any extra final files found after a client
-failure. Use `--protocol 1.1` for the HTTP/1.1 control. A partial batch makes the command exit with
-a failure. Report such batches separately when comparing elapsed time.
-
-See the [restart and performance results](../docs/internal/hub-journal-pilot.md)
-for the workloads, filesystem and interpretation.

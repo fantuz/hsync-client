@@ -2250,7 +2250,7 @@ def _dispatch_upload(file: File, permissions_only: bool) -> bool:
         try:
             _upload_file_attempt(file, permissions_only, confirm_checkpoint=confirm_checkpoint)
         except (RequestException, ServerError):
-            confirm_checkpoint = bool(CONFIG.get("HTTP2_HUB"))
+            confirm_checkpoint = bool(CONFIG.get("HTTP2_HUB") or CONFIG.get("HTTP3_HUB"))
             raise
 
     try:
@@ -2511,6 +2511,7 @@ def _handle_upload_conflict_response(file: File, response) -> bool:
     )
     if not duplicate and (
         CONFIG.get("HTTP2_HUB")
+        or CONFIG.get("HTTP3_HUB")
         or "superseded" in lower
         or "conflict_lost" in lower
         or "destination_changed" in lower
@@ -2634,7 +2635,7 @@ def _try_delta_upload(file: File, delta_ctx, t0: float) -> bool:
     try:
         upload_file_delta(file, delta_ctx)
     except (DeltaTransferError, OSError) as exc:
-        if isinstance(exc, RequestException) and CONFIG.get("HTTP2_HUB"):
+        if isinstance(exc, RequestException) and (CONFIG.get("HTTP2_HUB") or CONFIG.get("HTTP3_HUB")):
             raise  # A delta POST may already have committed. Confirm on retry.
         log.warning(f'Delta upload for "{file.filepath}" fell back to full transfer ({exc})')
         return False
@@ -2811,7 +2812,7 @@ def _upload_file_attempt(
                 return
             # A malformed delta/apply acknowledgement can follow a commit.
             # Check the hub before falling back to a full upload.
-            confirm_checkpoint = bool(CONFIG.get("HTTP2_HUB"))
+            confirm_checkpoint = bool(CONFIG.get("HTTP2_HUB") or CONFIG.get("HTTP3_HUB"))
 
         # Check for resumable upload. Permission-only uploads always probe (their
         # fast path depends on learning the peer already holds the content); small

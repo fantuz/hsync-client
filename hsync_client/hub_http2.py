@@ -2,12 +2,13 @@
 
 """Negotiated HTTPS transport for the central hub's Requests sessions."""
 
+import asyncio
 import atexit
 import io
 import os
 import ssl
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 from email.message import Message
 from http import HTTPStatus
 from http.client import HTTPResponse as StdlibHTTPResponse
@@ -21,27 +22,29 @@ from urllib3 import HTTPHeaderDict
 from urllib3.response import HTTPResponse
 from urllib3.util.ssl_ import create_urllib3_context
 
+from hsync_client.hub_io import HubLoop
 from hsync_client.ssl_utils import verify_peer_cert_fingerprint
 from hsync_client.utils.http import _HTTP_RETRY_METHODS, _HTTP_RETRY_TOTAL
 
-# Sessions remain local to their worker. Only the thread-safe connection pool is
-# shared; credentials, redirects and cookies still belong to Requests.
-_pools: dict[tuple[str, str | None, bool | str], httpcore.ConnectionPool] = {}
+# Workers own their Requests sessions. Each shared pool has one owner for HPACK
+# state, stream IDs and flow-control credit across all concurrent requests.
+_pools: dict[tuple[str, str | None, bool | str], "_HubPool"] = {}
 _lock = threading.Lock()
+
+
+class _PinnedObject(ssl.SSLObject):
+    def do_handshake(self) -> None:
+        super().do_handshake()
+        context = cast(_PinnedContext, self.context)
+        if not verify_peer_cert_fingerprint(self, context.fingerprint):
+            raise ssl.SSLCertVerificationError("Hub certificate fingerprint mismatch")
 
 
 class _PinnedContext(ssl.SSLContext):
     fingerprint: str
-
-    def wrap_socket(self, *args, **kwargs):
-        sock = super().wrap_socket(*args, **kwargs)
-        try:
-            if not verify_peer_cert_fingerprint(sock, self.fingerprint):
-                raise ssl.SSLCertVerificationError("Hub certificate fingerprint mismatch")
-        except BaseException:
-            sock.close()
-            raise
-        return sock
+    # Async TLS uses memory BIOs. Verify the live leaf before the handshake
+    # returns to httpcore and it can emit the first request headers.
+    sslobject_class = _PinnedObject
 
 
 def _context(pin: str | None, verify: bool | str) -> ssl.SSLContext:
@@ -49,7 +52,7 @@ def _context(pin: str | None, verify: bool | str) -> ssl.SSLContext:
         pinned = _PinnedContext(ssl.PROTOCOL_TLS_CLIENT)
         pinned.fingerprint = pin
         pinned.check_hostname = False
-        pinned.verify_mode = ssl.CERT_NONE  # the leaf is verified in wrap_socket
+        pinned.verify_mode = ssl.CERT_NONE  # the negotiated leaf is pinned during the handshake
         return pinned
     ca = verify if isinstance(verify, str) else DEFAULT_CA_BUNDLE_PATH
     try:
@@ -63,11 +66,65 @@ def _context(pin: str | None, verify: bool | str) -> ssl.SSLContext:
         raise exceptions.SSLError(str(exc)) from exc
 
 
-def _pool(hub: str, pin: str | None, verify: bool | str) -> httpcore.ConnectionPool:
+class _UploadStream:
+    def __init__(self, chunks: Iterable[bytes]):
+        self.chunks = chunks
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        iterator = iter(self.chunks)
+        # File reads and compression may block. Request the next chunk only
+        # when httpcore has finished sending the previous one.
+        while (chunk := await asyncio.to_thread(next, iterator, None)) is not None:
+            yield chunk
+
+
+class _DownloadStream:
+    def __init__(self, raw: httpcore.Response, owner: HubLoop):
+        self.raw = raw
+        self.owner = owner
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        chunks = self.raw.aiter_stream()
+        while (chunk := self.owner.run(anext(chunks, None))) is not None:
+            yield chunk
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if not self.owner.closed:
+            self.owner.run(self.raw.aclose())
+
+
+class _HubPool:
+    def __init__(self, context: ssl.SSLContext):
+        self.pool = httpcore.AsyncConnectionPool(ssl_context=context, http2=True)
+        self.owner = HubLoop()
+
+    def handle_request(self, request: httpcore.Request) -> httpcore.Response:
+        if not isinstance(request.stream, AsyncIterable):
+            request.stream = _UploadStream(request.stream)
+        raw = self.owner.run(self.pool.handle_async_request(request))
+        return httpcore.Response(
+            raw.status,
+            headers=raw.headers,
+            content=_DownloadStream(raw, self.owner),
+            extensions=raw.extensions,
+        )
+
+    def close(self) -> None:
+        try:
+            self.owner.run(self.pool.aclose())
+        finally:
+            self.owner.close()
+
+
+def _pool(hub: str, pin: str | None, verify: bool | str) -> _HubPool:
     key = (hub, pin, verify)
     with _lock:
         if key not in _pools:
-            _pools[key] = httpcore.ConnectionPool(ssl_context=_context(pin, verify), http2=True)
+            _pools[key] = _HubPool(_context(pin, verify))
         return _pools[key]
 
 
@@ -176,7 +233,7 @@ def _response(raw: httpcore.Response, method: str) -> HTTPResponse:
         original_response=cast(StdlibHTTPResponse, body),
         reason=reason,
         request_method=method,
-        version=20 if version == "HTTP/2" else 11,
+        version={"HTTP/3": 30, "HTTP/2": 20}.get(version, 11),
         version_string=version,
         preload_content=False,
         decode_content=False,

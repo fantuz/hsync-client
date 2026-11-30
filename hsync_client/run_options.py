@@ -70,6 +70,7 @@ class EndpointOptions:
     # udp candidate and the direct tier together.
     p2p_quic: bool | None = None
     http2: bool = False
+    http3: bool = False
 
 
 @dataclass(frozen=True, slots=True)

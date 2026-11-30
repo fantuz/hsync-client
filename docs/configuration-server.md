@@ -16,6 +16,8 @@ Server-mode configuration for connecting to a central HSYNC Server.
 | `--server-fingerprint` | Pin the server certificate fingerprint (`sha256:<hex>` or bare hex; repeat up to two for a rotation window) | — |
 | `--server-tofu` | Trust the server certificate on first use (TOFU) | `false` |
 | `--insecure` | Skip SSL certificate verification | `false` |
+| `--http2` | Offer HTTP/2 on HTTPS hub REST connections | `false` |
+| `--http3` | Require HTTP/3 over QUIC for hub REST requests | `false` |
 
 There is **no** `--api-key` flag. The account token is read from the
 `HSYNC_API_KEY` environment variable. The desktop GUI (and other parent
@@ -36,6 +38,21 @@ The option supports the usual CA, custom CA and pinned server certificates.
 Connections using a forward proxy, a client certificate, or `--insecure` use
 the existing HTTP/1.1 transport. The WebSocket event channel and P2P transfers
 use their existing transports.
+
+## HTTP/3 for hub transfers
+
+Run `hsync server --http3 --server-url https://hub.example.org:443 -b photos`
+against an HTTP/3 listener. Set the UDP listening port explicitly for
+nonstandard ports. The client opens QUIC directly and requires the server
+to negotiate HTTP/3. A blocked UDP port or failed handshake reports a
+connection error. HTTP/1.1 remains the default when both flags are omitted.
+
+HTTP/3 supports the normal CA store, `--ca-cert`, certificate pinning and
+explicit `--insecure`. The adapter checks a configured pin on the QUIC
+connection before sending the authorization header. Use a direct connection
+for HTTP/3. Forward proxies and client certificates are rejected. Continuous
+sync also needs TCP for WebSocket events on the same public endpoint.
+See the [Caddy deployment guide](caddy-hub.md).
 
 If a hub upload loses its reply, the client checks the stored content or
 partial offset before resending during the same retry sequence. Downloads
