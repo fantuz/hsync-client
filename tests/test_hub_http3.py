@@ -10,12 +10,13 @@ from functools import partial
 import pytest
 import requests
 from aioquic.asyncio import QuicConnectionProtocol, serve
-from aioquic.h3.connection import H3_ALPN, ErrorCode, H3Connection
+from aioquic.buffer import encode_uint_var
+from aioquic.h3.connection import H3_ALPN, ErrorCode, FrameType, H3Connection, encode_frame
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ProtocolNegotiated
 
-from hsync_client.hub_http3 import HubHttp3Adapter, close_h3_pools
+from hsync_client.hub_http3 import HubHttp3Adapter, _pool, close_h3_pools
 from hsync_client.ssl_utils import load_or_create_master_cert
 
 _LARGE = b"0123456789abcdef" * (512 * 1024)
@@ -37,7 +38,7 @@ class _Hub(QuicConnectionProtocol):
             if isinstance(ev, HeadersReceived):
                 headers = dict(ev.headers)
                 self.requests[ev.stream_id] = (headers, hashlib.sha256())
-                self.received.append((id(self), ev.stream_id, headers))
+                self.received.append((self, ev.stream_id, headers))
             elif isinstance(ev, DataReceived) and ev.stream_id in self.requests:
                 self.requests[ev.stream_id][1].update(ev.data)
             else:
@@ -65,6 +66,11 @@ class _Hub(QuicConnectionProtocol):
             out.append((b"content-range", b"bytes 17-99/100"))
         elif path == b"/session":
             out = [(b"set-cookie", b"hub=a; Path=/"), (b"set-cookie", b"node=b; Path=/")]
+        elif path == b"/goaway":
+            self._quic.send_stream_data(
+                self.http._local_control_stream_id,
+                encode_frame(FrameType.GOAWAY, encode_uint_var(stream_id + 4)),
+            )
         self.http.send_headers(
             stream_id,
             [(b":status", status), (b"content-length", str(len(body)).encode()), *out],
@@ -167,6 +173,42 @@ async def test_streaming_range_cookie_and_early_close(h3_hub):
     assert seen[2][2][b"cookie"] == b"hub=a; node=b"
 
 
+async def test_slow_reader_stops_server_credit_then_resumes_after_goaway(h3_hub):
+    url, ident, seen = h3_hub
+    with _session(url) as session:
+        session.verify = ident.cert_file
+        large = await asyncio.to_thread(session.get, url + "/large", stream=True, timeout=20)
+        with large:
+            server, stream_id, _ = seen[0]
+            wire = server._quic._streams[stream_id]
+            # Wait for the server to use the full advertised window. aioquic
+            # can have already granted 16 * 64 KiB when the reader pauses.
+            async with asyncio.timeout(10):
+                while not (256 * 1024 <= wire.sender.highest_offset == wire.max_stream_data_remote):
+                    await asyncio.sleep(0.01)
+            assert wire.sender.highest_offset <= (256 + 1024) * 1024 + 4096
+            assert (await asyncio.to_thread(session.get, url + "/goaway", timeout=5)).ok
+
+            async def wait_goaway():
+                async with asyncio.timeout(3):
+                    while not pool.current.draining:
+                        await asyncio.sleep(0.01)
+
+            pool = _pool(url, None, ident.cert_file)
+            await asyncio.to_thread(pool.owner.run, wait_goaway())
+            assert (await asyncio.to_thread(session.get, url + "/health", timeout=5)).ok
+            assert seen[0][0] is seen[1][0] and seen[2][0] is not server
+            assert wire.sender.highest_offset < len(_LARGE)
+
+            def drain():
+                digest = hashlib.sha256()
+                for part in large.iter_content(64 * 1024):
+                    digest.update(part)
+                return digest.digest()
+
+            assert await asyncio.to_thread(drain) == hashlib.sha256(_LARGE).digest()
+
+
 async def test_reset_does_not_replay_and_read_timeout_isolated(h3_hub):
     url, ident, seen = h3_hub
     data = b"request" * (256 * 1024)
@@ -183,6 +225,28 @@ async def test_reset_does_not_replay_and_read_timeout_isolated(h3_hub):
     await asyncio.to_thread(transfer)
     assert [headers[b":path"] for _, _, headers in seen] == [b"/reset", b"/stall", b"/digest"]
     assert len({peer for peer, _, _ in seen}) == 1
+
+
+async def test_tcp_only_hub_does_not_receive_credentials():
+    tcp_connections = []
+
+    async def accept(reader, writer):
+        tcp_connections.append(writer.get_extra_info("peername"))
+        writer.close()
+
+    server = await asyncio.start_server(accept, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    url = f"https://127.0.0.1:{port}"
+    async with server:
+        try:
+            with _session(url) as session, pytest.raises(requests.exceptions.ConnectionError):
+                await asyncio.to_thread(
+                    session.get, url + "/health", headers={"Authorization": "Bearer test"},
+                    verify=False, timeout=(0.3, 1),
+                )
+            assert tcp_connections == []
+        finally:
+            await asyncio.to_thread(close_h3_pools)
 
 
 def test_unsupported_proxy_certificate_and_wrong_origin_fail_closed():

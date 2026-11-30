@@ -14,6 +14,7 @@ import httpcore
 from aioquic.asyncio import QuicConnectionProtocol, connect
 from aioquic.h3.connection import H3_ALPN, ErrorCode, H3Connection
 from aioquic.h3.events import DataReceived, GoAwayReceived, HeadersReceived
+from aioquic.h3.exceptions import H3Error
 from aioquic.quic import events
 from aioquic.quic.configuration import QuicConfiguration
 from cryptography.hazmat.primitives import hashes
@@ -178,9 +179,9 @@ class _Protocol(QuicConnectionProtocol):
             self.http.send_headers(stream_id, headers, end_stream=not has_body)
             exchange.send_done = not has_body
             self.transmit()
-        except BaseException:
-            self.release(exchange)
-            raise
+        except H3Error as exc:
+            self.streams.pop(stream_id)
+            raise exceptions.ConnectionError(str(exc)) from exc
         return exchange
 
     async def write(self, exchange: _Exchange, piece: bytes, timeout: float | None) -> bool:
@@ -192,8 +193,10 @@ class _Protocol(QuicConnectionProtocol):
         deadline = None
         previous = None
         while True:
-            if exchange.error or self.error:
-                raise exchange.error or self.error  # type: ignore[misc]
+            if exchange.error:
+                raise exchange.error
+            if self.error:
+                raise self.error
             if exchange.send_done:
                 return False
             if exchange.status >= 400:
@@ -212,7 +215,10 @@ class _Protocol(QuicConnectionProtocol):
                 await asyncio.wait_for(self.acked.wait(), None if deadline is None else deadline - clock.time())
             except TimeoutError as exc:
                 raise exceptions.Timeout("HTTP/3 hub upload stalled") from exc
-        self.http.send_data(stream_id, piece, end_stream=not piece)
+        try:
+            self.http.send_data(stream_id, piece, end_stream=not piece)
+        except H3Error as exc:
+            raise exceptions.ConnectionError(str(exc)) from exc
         exchange.send_done = not piece
         self.transmit()
         return True
@@ -276,6 +282,8 @@ class _Pool:
                     p = await context.__aenter__()
                     self.connections[p] = asyncio.create_task(self._reap(p, context))
                     try:
+                        if self.closed:
+                            raise exceptions.ConnectionError("HTTP/3 hub transport has closed")
                         p.transmit()
                         await p.ready.wait()
                         if p.error:
@@ -294,10 +302,10 @@ class _Pool:
 
     async def shutdown(self) -> None:
         self.closed = True
-        tasks = list(self.connections.values())
         for protocol in self.connections:
             protocol.close()
-        await asyncio.gather(*tasks)
+        async with self.dial:
+            await asyncio.gather(*self.connections.values())
 
 
 def _pool(hub: str, pin: str | None, verify: bool | str) -> _Pool:
@@ -357,9 +365,9 @@ def _headers(request) -> list[tuple[bytes, bytes]]:
     if isinstance(connection, bytes):
         connection = connection.decode("ascii")
     skip.update(name.strip().lower() for name in connection.split(","))
-    for key, value in request.headers.items():
+    for key, raw_value in request.headers.items():
         name = key.lower()
-        value = value.encode("latin-1") if isinstance(value, str) else value
+        value = raw_value.encode("latin-1") if isinstance(raw_value, str) else raw_value
         if name not in skip and (name != "te" or value.lower() == b"trailers"):
             headers.append((name.encode("ascii"), value))
     return headers
@@ -374,9 +382,7 @@ async def _await_headers(exchange: _Exchange, timeout: float | None) -> None:
 
 def _pieces(body) -> Iterator[bytes]:
     for chunk in (body,) if isinstance(body, bytes) else body:
-        if isinstance(chunk, str):
-            chunk = chunk.encode()
-        view = memoryview(chunk)
+        view = memoryview(chunk.encode() if isinstance(chunk, str) else chunk)
         for offset in range(0, len(view), _BLOCK):
             yield bytes(view[offset:offset + _BLOCK])
 

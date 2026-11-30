@@ -189,6 +189,7 @@ def _sync(hub, base, flag, directory, bucket, direction):
     env.update(
         HSYNC_API_KEY=hub.api_key,
         HSYNC_DEVICE_DIR=str(directory.parent / "device"),
+        HSYNC_LOCKS_DIR=str(directory.parent / "locks"),
         HSYNC_STATE_DIR=str(directory.parent / (directory.name + "-state")),
         NO_PROXY="127.0.0.1,localhost",
         no_proxy="127.0.0.1,localhost",
@@ -222,7 +223,9 @@ def _sync(hub, base, flag, directory, bucket, direction):
         timeout=120,
         env=env,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    # pytest includes this log if a later wire or digest assertion fails.
+    print(result.stdout, result.stderr, sep="\n")
+    assert result.returncode == 0
 
 
 def _access_log(access, method, path):
