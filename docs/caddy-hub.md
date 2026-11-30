@@ -54,6 +54,6 @@ poetry install --with blackbox
 HSYNC_BB_HUB_PROTOCOLS=1 poetry run pytest -q tests/test_bb_hub_protocols.py
 ```
 
-Set `HSYNC_TEST_CADDY` to an executable path if Caddy is outside `PATH`. The suite runs the client, Caddy and the hub on loopback with a temporary TLS identity. For each transport it synchronizes 16 files of at least 4 MiB, checks the negotiated protocol and SHA-256, and exercises a partial upload across a hub restart, a Range download and recovery when the hub commits an upload and the client receives a 503.
+Set `CADDY_BIN` to an executable path if Caddy is outside `PATH`. The suite runs the client, Caddy and the hub on loopback with a temporary TLS identity. For each transport it synchronizes 16 files of at least 4 MiB, checks the negotiated protocol and SHA-256, and exercises a partial upload across a hub restart, a Range download and recovery when the hub commits an upload and the client receives a 503.
 
 See [Caddy's protocol settings](https://caddyserver.com/docs/caddyfile/options#protocols) and [reverse proxy configuration](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy).

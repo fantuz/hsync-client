@@ -154,7 +154,7 @@ def edge(tmp_path, restartable_live_server, bb_restartable_bucket, batch_gate):
     }
     with log.open("w", encoding="utf-8") as output:
         proc = subprocess.Popen(
-            [os.environ.get("HSYNC_TEST_CADDY", "caddy"), "run", "--config", str(config)],
+            [os.environ.get("CADDY_BIN", "caddy"), "run", "--config", str(config)],
             stdin=subprocess.DEVNULL,
             stdout=output,
             stderr=subprocess.STDOUT,
@@ -195,12 +195,32 @@ def _sync(hub, base, flag, directory, bucket, direction):
     )
     result = subprocess.run(
         [
-            str(client), "server", "--server-url", base, "--ca-cert", hub.cert_file, flag,
-            "-b", bucket, "-p", str(directory), "--once", "--sync-direction", direction,
-            "--no-autotune", "--max-concurrent-transfers", str(WORKERS), "--no-compression",
-            "--no-delta", "--min-free-disk-space", "0",
+            str(client),
+            "server",
+            "--server-url",
+            base,
+            "--ca-cert",
+            hub.cert_file,
+            flag,
+            "-b",
+            bucket,
+            "-p",
+            str(directory),
+            "--once",
+            "--sync-direction",
+            direction,
+            "--no-autotune",
+            "--max-concurrent-transfers",
+            str(WORKERS),
+            "--no-compression",
+            "--no-delta",
+            "--min-free-disk-space",
+            "0",
         ],
-        capture_output=True, text=True, timeout=120, env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -208,7 +228,8 @@ def _sync(hub, base, flag, directory, bucket, direction):
 def _access_log(access, method, path):
     records = (json.loads(line) for line in access.read_text(encoding="utf-8").splitlines())
     return [
-        row for row in records
+        row
+        for row in records
         if row["request"]["method"] == method and urlsplit(row["request"]["uri"]).path == path
     ]
 
@@ -242,19 +263,22 @@ def test_hub_transfers(tmp_path, restartable_live_server, bb_restartable_bucket,
     partial = requests.post(
         hub.base_url + files,
         data={"cid": BB_CLIENT_CID, "size": FILE_SIZE, "sha256sum": expected[first]},
-        files={"file": (first, prefix)}, **auth,
+        files={"file": (first, prefix)},
+        **auth,
     )
     assert partial.status_code == 202, partial.text
     hub.restart()
     status = requests.get(
         hub.base_url + files + "/upload-status",
-        params={"filename": first, "sha256sum": expected[first], "size": FILE_SIZE}, **auth,
+        params={"filename": first, "sha256sum": expected[first], "size": FILE_SIZE},
+        **auth,
     )
     assert status.json()["offset"] == PREFIX_SIZE, status.text
     _sync(hub, base, flag, source, bucket, "upload-only")
     uploads = _access_log(access, "POST", files)
     assert len(uploads) == WORKERS
     assert all(r["request"]["proto"] == wire and r["status"] == 201 for r in uploads)
+    assert len({r["request"]["remote_port"] for r in uploads}) == 1
     # The resumed request contains only the suffix plus multipart metadata.
     assert sum(PREFIX_SIZE < r["bytes_read"] < PREFIX_SIZE + 16_384 for r in uploads) == 1
 
@@ -266,6 +290,7 @@ def test_hub_transfers(tmp_path, restartable_live_server, bb_restartable_bucket,
     downloads = _access_log(access, "GET", files + "/download")
     assert len(downloads) == WORKERS + 1
     assert all(r["request"]["proto"] == wire for r in downloads)
+    assert len({r["request"]["remote_port"] for r in downloads if r["status"] == 200}) == 1
     assert sum(r["status"] == 200 for r in downloads) == WORKERS
     (resume,) = [r for r in downloads if r["status"] == 206]
     (byte_range,) = resume["request"]["headers"]["Range"]
@@ -278,9 +303,7 @@ def test_hub_transfers(tmp_path, restartable_live_server, bb_restartable_bucket,
 
     # Replace just the origin's successful 201. A small file skips the ordinary
     # preflight, so its one status GET must be recovery after the missing receipt.
-    made = requests.post(
-        hub.base_url + "/api/v1/buckets", params={"bucket": LOST_BUCKET}, **auth,
-    )
+    made = requests.post(hub.base_url + "/api/v1/buckets", params={"bucket": LOST_BUCKET}, **auth)
     assert made.status_code == 201, made.text
     isolated = tmp_path / "lost"
     isolated.mkdir()
@@ -294,5 +317,9 @@ def test_hub_transfers(tmp_path, restartable_live_server, bb_restartable_bucket,
     assert post["request"]["proto"] == probe["request"]["proto"] == wire
     assert post["status"] == 503 and probe["status"] == 200 and post["ts"] <= probe["ts"]
     assert parse_qs(urlsplit(probe["request"]["uri"]).query)["sha256sum"] == [_file_hash(sample)]
-    actual = requests.get(hub.base_url + lost_files + "/download", params={"filename": sample.name}, **auth)
+    actual = requests.get(
+        hub.base_url + lost_files + "/download",
+        params={"filename": sample.name, "cid": BB_CLIENT_CID},
+        **auth,
+    )
     assert actual.status_code == 200 and actual.content == sample.read_bytes()

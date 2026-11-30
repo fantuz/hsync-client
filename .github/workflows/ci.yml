@@ -180,5 +180,5 @@ jobs:
         working-directory: hsync-client
         env:
           HSYNC_BB_HUB_PROTOCOLS: "1"
-          HSYNC_TEST_CADDY: ${{ runner.temp }}/caddy
+          CADDY_BIN: ${{ runner.temp }}/caddy
         run: poetry run pytest -q tests/test_bb_hub_protocols.py

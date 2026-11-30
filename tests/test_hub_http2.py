@@ -20,6 +20,25 @@ from hsync_client.ssl_utils import load_or_create_master_cert
 from hsync_client.utils.http import get_http_session, get_ssl_verify
 
 
+async def _read_fixture_body(path, receive, stored):
+    digest = hashlib.sha256()
+    while True:
+        event = await receive()
+        if event["type"] != "http.request":
+            return None
+        if path == "/digest":
+            digest.update(event["body"])
+        else:
+            stored.extend(event["body"])
+        if not event["more_body"]:
+            break
+    if path == "/digest":
+        return digest.hexdigest().encode()
+    if path == "/offset":
+        return str(len(stored)).encode()
+    return bytes(stored)
+
+
 @pytest.fixture
 def tls_hub(tmp_path, monkeypatch, unused_tcp_port):
     monkeypatch.setenv("HSYNC_DEVICE_DIR", str(tmp_path))
@@ -50,20 +69,9 @@ def tls_hub(tmp_path, monkeypatch, unused_tcp_port):
             if sum(p == path for p, _ in requests_seen) == 2:
                 both_active.set()
             await asyncio.wait_for(both_active.wait(), timeout=5)
-        digest = hashlib.sha256()
-        more = True
-        while more:
-            event = await receive()
-            if event["type"] != "http.request":
-                return
-            if path == "/digest":
-                digest.update(event["body"])
-            else:
-                stored.extend(event["body"])
-            more = event["more_body"]
-        body = str(len(stored)).encode() if path == "/offset" else bytes(stored)
-        if path == "/digest":
-            body = digest.hexdigest().encode()
+        body = await _read_fixture_body(path, receive, stored)
+        if body is None:
+            return
         headers = []
         if path == "/compressed":
             body = compress_data(body)
