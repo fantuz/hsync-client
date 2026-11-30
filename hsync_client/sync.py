@@ -1854,13 +1854,8 @@ async def _execute_parallel_transfers(
 
     # Permission-only uploads skip the content dedup on the peer (same-SHA
     # branch applies the new mode); they re-use the same upload machinery.
-    if permission_uploads:
-        perm_upload = partial(
-            upload_file,
-            permissions_only=True,
-            inventory_observer=inventory_observer,
-        )
-        tasks.extend(transfer_with_semaphore(perm_upload, file) for file in permission_uploads)
+    perm_upload = partial(upload_file, permissions_only=True, inventory_observer=inventory_observer)
+    tasks.extend(transfer_with_semaphore(perm_upload, file) for file in permission_uploads or ())
 
     # Execute all transfers concurrently
     if tasks:

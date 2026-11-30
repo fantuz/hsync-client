@@ -13,10 +13,11 @@ from unittest.mock import Mock
 import pytest
 import requests
 from hsync_common.models.file import File
-from hsync_common.models.sqlstore import reset_state_db_cache
+from hsync_common.models.sqlstore import get_state_db, reset_state_db_cache
+from hsync_common.models.sync_action import SyncActionName
 
-from hsync_client import remote_websocket, sync, sync_state, transfer
-from hsync_client.state_backend import reset_bucket_folder_cache
+from hsync_client import remote_websocket, sync, sync_state, tombstones, transfer
+from hsync_client.state_backend import reset_bucket_folder_cache, resolve_bucket_folder
 from hsync_client.upload_journal import UploadJournal, reset_upload_state
 
 CID = "x" * 21
@@ -89,6 +90,13 @@ def manifest(path, body):
     }
 
 
+def reopen_state():
+    sync_state._stores.clear()
+    tombstones._stores.clear()
+    reset_bucket_folder_cache()
+    reset_state_db_cache()
+
+
 def interrupt_overwrite(path, monkeypatch, *, watcher=False):
     content_file(path, b"aaaa")
     sync_state.record_base(str(path), digest(b"aaaa"), origin_cid=CID, vclock={CID: 1})
@@ -114,9 +122,7 @@ def interrupt_overwrite(path, monkeypatch, *, watcher=False):
     post.assert_called_once()
 
     # A new process reopens SQLite without the watcher's cached version or clock.
-    sync_state._stores.clear()
-    reset_bucket_folder_cache()
-    reset_state_db_cache()
+    reopen_state()
     journal = UploadJournal.configured()
     assert sync_state.get_base_hash(str(path)) == edited.sha256sum
     assert journal.for_path(path.name).prior_base == digest(b"aaaa")
@@ -195,8 +201,7 @@ async def test_replacement_worker_dies_before_recording_its_new_edit(source, mon
     # before its own crash, then the user restored their B on disk.
     journal.prepare_group([content_file(source, b"cccc")])
     content_file(source, b"bbbb")
-    sync_state._stores.clear()
-    reset_state_db_cache()
+    reopen_state()
     monkeypatch.setattr(sync, "get_files_remote", lambda: [manifest(source, b"aaaa")])
     monkeypatch.setattr(transfer, "get", Mock(return_value=reply(200, {"status": "new", "offset": 0})))
     posted = Mock(return_value=reply(201, {}))
@@ -350,6 +355,52 @@ def test_group_failure_rolls_back_and_watcher_sends_no_unjournaled_body(source, 
     assert not transfer.upload_file(file, check_size=False)
     assert journal.owns(old[0])
     post.assert_not_called()
+
+
+def test_reopen_early_journal_keeps_unknown_base_and_preserves_local_conflict(source):
+    file = content_file(source, b"bbbb")
+    sync_state.record_base(str(source), file.sha256sum, origin_cid=CID, vclock={CID: 2})
+    sync_state.flush()
+    folder, db_path = resolve_bucket_folder(str(source.parent))
+    db = get_state_db(db_path)
+    with db.transaction():
+        db.conn.execute("""
+            CREATE TABLE pending_hub_upload (
+                folder_id TEXT NOT NULL REFERENCES folders(folder_id) ON DELETE CASCADE,
+                hub TEXT NOT NULL, bucket TEXT NOT NULL, path TEXT NOT NULL,
+                sha256 TEXT NOT NULL, size INTEGER NOT NULL, generation TEXT NOT NULL,
+                PRIMARY KEY (folder_id, hub, bucket, path)
+            ) WITHOUT ROWID
+        """)
+        db.conn.execute(
+            "INSERT INTO pending_hub_upload VALUES (?,?,?,?,?,?,?)",
+            (folder, "hub", "home", source.name, file.sha256sum, file.size, "original"),
+        )
+    reopen_state()
+    journal = UploadJournal(get_state_db(db_path), folder, "hub", "home", str(source.parent))
+    (old,) = journal.pending()
+    assert (old.generation, old.sha256, old.size) == ("original", file.sha256sum, file.size)
+    assert old.prior_base is None and old.prepared_base is None
+
+    (send,) = sync.get_sync_actions(
+        [manifest(source, b"aaaa")], [], persist_state=False, pending_upload=journal.for_path
+    )
+    assert send.name == SyncActionName.upload
+
+    # An unrelated writer and an unknown common ancestor use the usual
+    # conflict-copy rule when the hub's digest wins the deterministic tie.
+    remote = manifest(source, b"cccc")
+    remote["version"] = {"vclock": {"y" * 21: 1}}
+    actions = sync.get_sync_actions([remote], [], persist_state=False, pending_upload=journal.for_path)
+    assert len(actions) == 1 and actions[0].name == SyncActionName.download and actions[0].conflict
+    before = set(source.parent.iterdir())
+    assert sync._preserve_conflicts(actions, Mock()) == 1
+    (copy,) = set(source.parent.iterdir()) - before
+    assert copy.read_bytes() == source.read_bytes() == b"bbbb"
+
+    reopen_state()
+    reopened = UploadJournal(get_state_db(db_path), folder, "hub", "home", str(source.parent))
+    assert reopened.owns(old)
 
 
 def test_scope_and_folder_reset(source, monkeypatch):

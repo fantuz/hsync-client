@@ -76,6 +76,13 @@ class UploadJournal:
                     PRIMARY KEY (folder_id, hub, bucket, path)
                 ) WITHOUT ROWID
             """)
+            # Early journal rows did not record the preceding content. Keep
+            # their path, digest and ownership, and leave that ancestor unknown.
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_hub_upload)")}
+            if "prior_base" not in columns:
+                conn.execute("ALTER TABLE pending_hub_upload ADD COLUMN prior_base TEXT")
+            if "prepared_base" not in columns:
+                conn.execute("ALTER TABLE pending_hub_upload ADD COLUMN prepared_base TEXT")
 
     @classmethod
     def configured(cls) -> UploadJournal | None:
@@ -118,7 +125,9 @@ class UploadJournal:
                     recovering=previous is not None,
                 )
                 conn.execute(
-                    "INSERT OR REPLACE INTO pending_hub_upload VALUES (?,?,?,?,?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO pending_hub_upload "
+                    "(folder_id,hub,bucket,path,sha256,size,generation,prior_base,prepared_base) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
                     (*key, file.sha256sum, file.size, intent.generation, intent.prior_base, stored),
                 )
                 intents.append(intent)
